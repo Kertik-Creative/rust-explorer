@@ -3,6 +3,8 @@ use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
@@ -15,14 +17,14 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{EM_GETSEL, EM_SETSEL};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SetFocus, VK_ESCAPE, VK_RETURN, VK_TAB,
+    SetFocus, VK_BACK, VK_DELETE, VK_ESCAPE, VK_RETURN, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW,
     GetWindowTextLengthW, GetWindowTextW, IsWindow, PostMessageW, SendMessageW,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, EN_CHANGE, GWLP_USERDATA, GWLP_WNDPROC,
-    SWP_NOACTIVATE, SWP_NOZORDER, WM_APP, WM_CHAR, WM_COMMAND, WM_CTLCOLOREDIT, WM_KEYDOWN,
-    WM_KILLFOCUS, WM_NCDESTROY, WM_SETFONT, WNDPROC, WS_CHILD, WS_VISIBLE,
+    SWP_NOACTIVATE, SWP_NOZORDER, WM_APP, WM_CHAR, WM_CLEAR, WM_COMMAND, WM_CTLCOLOREDIT, WM_CUT,
+    WM_KEYDOWN, WM_KILLFOCUS, WM_NCDESTROY, WM_PASTE, WM_SETFONT, WNDPROC, WS_CHILD, WS_VISIBLE,
 };
 
 use crate::core::snapshot::{split_stem_ext, validate_filename};
@@ -36,6 +38,10 @@ const ES_AUTOHSCROLL_STYLE: u32 = 0x0080;
 
 /// Custom window message posted to the parent HWND when an inline edit event is ready.
 pub const WM_INLINE_EDIT_EVENT: u32 = WM_APP + 0x41;
+
+/// Custom window message posted back to the subclassed `EDIT` HWND when async
+/// address-bar path autocomplete completes on a worker thread.
+pub const WM_AUTOCOMPLETE_RESULT: u32 = WM_APP + 0x42;
 
 /// Operating mode for [`InlineEditOverlay`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,6 +175,99 @@ fn set_hwnd_text_and_sel(hwnd: HWND, text: &str, sel_start: u32, sel_end: u32) {
     }
 }
 
+fn apply_autocomplete_to_hwnd(hwnd: HWND, text: &str) {
+    let end = text.encode_utf16().count() as u32;
+    set_hwnd_text_and_sel(hwnd, text, end, end);
+}
+
+#[derive(Debug)]
+struct AutocompleteShared {
+    generation: AtomicU64,
+    latest: Mutex<Option<(u64, String)>>,
+}
+
+impl AutocompleteShared {
+    fn new() -> Self {
+        Self {
+            generation: AtomicU64::new(0),
+            latest: Mutex::new(None),
+        }
+    }
+
+    fn current_generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    fn bump_generation(&self) -> u64 {
+        if let Ok(mut guard) = self.latest.lock() {
+            *guard = None;
+        }
+        self.generation.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
+    }
+
+    fn store_if_current(&self, generation: u64, completed: String) -> bool {
+        if self.generation.load(Ordering::SeqCst) != generation {
+            return false;
+        }
+        if let Ok(mut guard) = self.latest.lock() {
+            if self.generation.load(Ordering::SeqCst) != generation {
+                return false;
+            }
+            *guard = Some((generation, completed));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn take_if_current(&self, expected_generation: u64) -> Option<String> {
+        if self.generation.load(Ordering::SeqCst) != expected_generation {
+            return None;
+        }
+        let mut guard = self.latest.lock().ok()?;
+        match guard.take() {
+            Some((generation, path))
+                if generation == expected_generation
+                    && self.generation.load(Ordering::SeqCst) == expected_generation =>
+            {
+                Some(path)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn spawn_autocomplete_worker(
+    edit_hwnd: HWND,
+    input: String,
+    generation: u64,
+    shared: Arc<AutocompleteShared>,
+) {
+    let hwnd_raw = edit_hwnd.0 as usize;
+    let _ = std::thread::Builder::new()
+        .name("inline-edit-autocomplete".to_string())
+        .spawn(move || {
+            if shared.current_generation() != generation {
+                return;
+            }
+            let Some(completed) = autocomplete_path(&input) else {
+                return;
+            };
+            if !shared.store_if_current(generation, completed) {
+                return;
+            }
+            let target_hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+            unsafe {
+                let _ = PostMessageW(
+                    Some(target_hwnd),
+                    WM_AUTOCOMPLETE_RESULT,
+                    WPARAM(generation as usize),
+                    LPARAM(0),
+                );
+            }
+        });
+}
+
 struct OverlayInner {
     parent: HWND,
     edit_hwnd: HWND,
@@ -183,10 +282,15 @@ struct OverlayInner {
     font: HFONT,
     validation_error: Option<String>,
     events: VecDeque<InlineEditEvent>,
+    autocomplete: Arc<AutocompleteShared>,
     closing: bool,
 }
 
 impl OverlayInner {
+    fn invalidate_autocomplete(&self) {
+        self.autocomplete.bump_generation();
+    }
+
     fn free_gdi(&mut self) {
         if !self.bg_brush.is_invalid() {
             unsafe {
@@ -354,6 +458,7 @@ impl InlineEditOverlay {
             font,
             validation_error: None,
             events: VecDeque::new(),
+            autocomplete: Arc::new(AutocompleteShared::new()),
             closing: false,
         }));
 
@@ -485,7 +590,9 @@ impl InlineEditOverlay {
                             InlineEditMode::SearchBox => {
                                 state.push_event(InlineEditEvent::SearchTextChanged(current));
                             }
-                            InlineEditMode::AddressBar => {}
+                            InlineEditMode::AddressBar => {
+                                state.invalidate_autocomplete();
+                            }
                         }
                     }
                     if let Some(parent) = invalidate_parent {
@@ -553,11 +660,45 @@ impl InlineEditOverlay {
         );
     }
 
+    /// Returns the current monotonic autocomplete generation token when the overlay is open.
+    pub fn autocomplete_generation(&self) -> Option<u64> {
+        self.inner.as_ref().and_then(|rc| {
+            let state = rc.borrow();
+            if state.closing {
+                None
+            } else {
+                Some(state.autocomplete.current_generation())
+            }
+        })
+    }
+
+    /// Applies `completed` to the `EDIT` control only if the overlay is still open in
+    /// `AddressBar` mode and `generation` matches the active autocomplete generation token.
+    pub fn apply_autocomplete_if_current(&mut self, generation: u64, completed: &str) -> bool {
+        let Some(rc) = &self.inner else {
+            return false;
+        };
+        let apply_hwnd = {
+            let state = rc.borrow();
+            if state.closing
+                || !matches!(state.mode, InlineEditMode::AddressBar)
+                || state.autocomplete.current_generation() != generation
+            {
+                return false;
+            }
+            state.invalidate_autocomplete();
+            state.edit_hwnd
+        };
+        apply_autocomplete_to_hwnd(apply_hwnd, completed);
+        true
+    }
+
     pub fn close(&mut self) {
         if let Some(rc) = self.inner.take() {
             let hwnd = {
                 let mut state = rc.borrow_mut();
                 state.closing = true;
+                state.invalidate_autocomplete();
                 state.edit_hwnd
             };
             if unsafe { IsWindow(Some(hwnd)).as_bool() } {
@@ -595,6 +736,7 @@ unsafe extern "system" fn edit_subclass_proc(
                 let text = read_hwnd_text(hwnd);
                 let invalidate_parent = {
                     let mut state = inner_rc.borrow_mut();
+                    state.invalidate_autocomplete();
                     let mode = state.mode.clone();
                     match mode {
                         InlineEditMode::Rename { target_idx, .. } => match validate_filename(&text) {
@@ -631,18 +773,26 @@ unsafe extern "system" fn edit_subclass_proc(
                 return LRESULT(0);
             } else if vk == VK_ESCAPE.0 {
                 let mut state = inner_rc.borrow_mut();
+                state.invalidate_autocomplete();
                 state.push_event(InlineEditEvent::Cancelled);
                 return LRESULT(0);
             } else if vk == VK_TAB.0 {
-                let is_addr = matches!(inner_rc.borrow().mode, InlineEditMode::AddressBar);
-                if is_addr {
-                    let current = read_hwnd_text(hwnd);
-                    if let Some(completed) = autocomplete_path(&current) {
-                        let end = completed.encode_utf16().count() as u32;
-                        set_hwnd_text_and_sel(hwnd, &completed, end, end);
+                let task = {
+                    let state = inner_rc.borrow();
+                    if matches!(state.mode, InlineEditMode::AddressBar) && !state.closing {
+                        let generation = state.autocomplete.bump_generation();
+                        Some((generation, Arc::clone(&state.autocomplete)))
+                    } else {
+                        None
                     }
+                };
+                if let Some((generation, shared)) = task {
+                    let current = read_hwnd_text(hwnd);
+                    spawn_autocomplete_worker(hwnd, current, generation, shared);
                     return LRESULT(0);
                 }
+            } else if vk == VK_BACK.0 || vk == VK_DELETE.0 {
+                inner_rc.borrow().invalidate_autocomplete();
             }
         }
         WM_CHAR => {
@@ -650,15 +800,40 @@ unsafe extern "system" fn edit_subclass_proc(
             if ch == b'\r' as u32 || ch == b'\n' as u32 || ch == 0x1B || ch == b'\t' as u32 {
                 return LRESULT(0);
             }
+            inner_rc.borrow().invalidate_autocomplete();
+        }
+        WM_PASTE | WM_CUT | WM_CLEAR => {
+            inner_rc.borrow().invalidate_autocomplete();
+        }
+        WM_AUTOCOMPLETE_RESULT => {
+            let msg_gen = wparam.0 as u64;
+            let completed = {
+                let state = inner_rc.borrow();
+                if !state.closing && matches!(state.mode, InlineEditMode::AddressBar) {
+                    let result = state.autocomplete.take_if_current(msg_gen);
+                    if result.is_some() {
+                        state.invalidate_autocomplete();
+                    }
+                    result
+                } else {
+                    None
+                }
+            };
+            if let Some(text) = completed {
+                apply_autocomplete_to_hwnd(hwnd, &text);
+            }
+            return LRESULT(0);
         }
         WM_KILLFOCUS => {
             if let Ok(mut state) = inner_rc.try_borrow_mut() {
+                state.invalidate_autocomplete();
                 if !state.closing {
                     state.push_event(InlineEditEvent::Cancelled);
                 }
             }
         }
         WM_NCDESTROY => {
+            inner_rc.borrow().invalidate_autocomplete();
             unsafe {
                 if let Some(proc_fn) = orig_proc {
                     SetWindowLongPtrW(hwnd, GWLP_WNDPROC, proc_fn as usize as isize);
@@ -859,6 +1034,191 @@ mod tests {
 
         overlay.close();
         assert!(!overlay.is_open());
+        unsafe {
+            let _ = DestroyWindow(host.hwnd());
+        }
+    }
+
+    #[test]
+    fn test_inline_edit_async_autocomplete_generation_gating() {
+        let _com = StaComGuard::init().expect("STA COM");
+        let graphics = Rc::new(SharedGraphics::new().expect("SharedGraphics"));
+        let host = ExplorerWindowHost::create(
+            graphics,
+            WindowConfig {
+                visible: false,
+                width_dip: 640.0,
+                height_dip: 480.0,
+                ..Default::default()
+            },
+            Box::new(NoopWindowHandler),
+        )
+        .expect("host");
+
+        let mut overlay = InlineEditOverlay::new();
+        overlay
+            .open(
+                host.hwnd(),
+                Rect::new(24.0, 48.0, 320.0, 28.0),
+                96,
+                host.theme(),
+                InlineEditMode::AddressBar,
+                r"C:\temp\alp",
+            )
+            .expect("open address bar");
+
+        let edit_hwnd = overlay.hwnd().expect("edit hwnd");
+        let gen0 = overlay.autocomplete_generation().expect("gen0");
+
+        // Wrong future generation must be rejected.
+        assert!(!overlay.apply_autocomplete_if_current(gen0 + 99, r"C:\temp\Wrong\"));
+        assert_eq!(overlay.text(), r"C:\temp\alp");
+
+        // EN_CHANGE invalidates prior generation.
+        let _ = overlay.handle_parent_message(
+            WM_COMMAND,
+            WPARAM((EN_CHANGE as usize) << 16),
+            LPARAM(edit_hwnd.0 as isize),
+        );
+        let gen1 = overlay.autocomplete_generation().expect("gen1");
+        assert!(gen1 > gen0);
+        assert!(!overlay.apply_autocomplete_if_current(gen0, r"C:\temp\Stale\"));
+        assert_eq!(overlay.text(), r"C:\temp\alp");
+
+        // Current generation applies and places caret at end.
+        assert!(overlay.apply_autocomplete_if_current(gen1, r"C:\temp\AlphaDir\"));
+        assert_eq!(overlay.text(), r"C:\temp\AlphaDir\");
+        let len_u16 = r"C:\temp\AlphaDir\".encode_utf16().count() as u32;
+        assert_eq!(overlay.selection_utf16(), Some((len_u16, len_u16)));
+
+        // Applying the same generation twice is rejected (consumed).
+        assert!(!overlay.apply_autocomplete_if_current(gen1, r"C:\temp\Again\"));
+
+        // Escape (cancel) invalidates active generation.
+        let gen_before_esc = overlay.autocomplete_generation().expect("gen_before_esc");
+        unsafe {
+            let _ = SendMessageW(
+                edit_hwnd,
+                WM_KEYDOWN,
+                Some(WPARAM(VK_ESCAPE.0 as usize)),
+                Some(LPARAM(0)),
+            );
+        }
+        assert!(!overlay.apply_autocomplete_if_current(gen_before_esc, r"C:\temp\AfterEsc\"));
+
+        // Closing overlay rejects any completion.
+        overlay.close();
+        assert!(!overlay.apply_autocomplete_if_current(gen_before_esc + 1, r"C:\temp\Closed\"));
+
+        unsafe {
+            let _ = DestroyWindow(host.hwnd());
+        }
+    }
+
+    #[test]
+    fn test_inline_edit_tab_async_worker_posts_completion_and_rejects_stale() {
+        use std::time::{Duration, Instant};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("AlphaDir")).expect("mkdir");
+
+        let _com = StaComGuard::init().expect("STA COM");
+        let graphics = Rc::new(SharedGraphics::new().expect("SharedGraphics"));
+        let host = ExplorerWindowHost::create(
+            graphics,
+            WindowConfig {
+                visible: false,
+                width_dip: 640.0,
+                height_dip: 480.0,
+                ..Default::default()
+            },
+            Box::new(NoopWindowHandler),
+        )
+        .expect("host");
+
+        let partial = format!("{}\\alp", dir.path().display());
+        let mut overlay = InlineEditOverlay::new();
+        overlay
+            .open(
+                host.hwnd(),
+                Rect::new(24.0, 48.0, 320.0, 28.0),
+                96,
+                host.theme(),
+                InlineEditMode::AddressBar,
+                &partial,
+            )
+            .expect("open address bar");
+
+        let edit_hwnd = overlay.hwnd().expect("edit hwnd");
+
+        // Trigger Tab: returns immediately and dispatches worker thread.
+        unsafe {
+            let _ = SendMessageW(
+                edit_hwnd,
+                WM_KEYDOWN,
+                Some(WPARAM(VK_TAB.0 as usize)),
+                Some(LPARAM(0)),
+            );
+        }
+
+        // Pump UI messages until worker posts WM_AUTOCOMPLETE_RESULT back to edit_hwnd.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut msg = MSG::default();
+        while Instant::now() < deadline {
+            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            if overlay.text().ends_with("AlphaDir\\") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            overlay.text().ends_with("AlphaDir\\"),
+            "async Tab autocomplete should complete via PostMessageW, got {:?}",
+            overlay.text()
+        );
+
+        // Now verify stale worker completion is rejected if user edits before message arrives.
+        set_hwnd_text_and_sel(edit_hwnd, &partial, 0, 0);
+        unsafe {
+            let _ = SendMessageW(
+                edit_hwnd,
+                WM_KEYDOWN,
+                Some(WPARAM(VK_TAB.0 as usize)),
+                Some(LPARAM(0)),
+            );
+        }
+        set_hwnd_text_and_sel(edit_hwnd, r"C:\UserTyped", 0, 0);
+        let _ = overlay.handle_parent_message(
+            WM_COMMAND,
+            WPARAM((EN_CHANGE as usize) << 16),
+            LPARAM(edit_hwnd.0 as isize),
+        );
+
+        let settle_until = Instant::now() + Duration::from_millis(120);
+        while Instant::now() < settle_until {
+            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            overlay.text(),
+            r"C:\UserTyped",
+            "stale async autocomplete completion must not overwrite newer user text"
+        );
+
+        overlay.close();
         unsafe {
             let _ = DestroyWindow(host.hwnd());
         }

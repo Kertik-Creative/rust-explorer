@@ -15,7 +15,6 @@ pub const TAB_TEAR_OFF_THRESHOLD_DIP: f32 = 36.0;
 const TAB_STRIP_LEFT_PAD_DIP: f32 = 8.0;
 const TAB_TOP_PAD_DIP: f32 = 4.0;
 const TAB_MAX_WIDTH_DIP: f32 = 220.0;
-const TAB_MIN_WIDTH_DIP: f32 = 76.0;
 const TAB_GAP_DIP: f32 = 2.0;
 const ADD_BUTTON_SIZE_DIP: f32 = 28.0;
 const CLOSE_BUTTON_SIZE_DIP: f32 = 20.0;
@@ -300,11 +299,7 @@ impl TabBarState {
         let avail_w = (strip_rect.width - left_pad - right_reserve).max(0.0);
         let total_gaps = TAB_GAP_DIP * count.saturating_sub(1) as f32;
         let raw_tab_w = ((avail_w - total_gaps) / count as f32).max(0.0);
-        let tab_w = if raw_tab_w >= TAB_MIN_WIDTH_DIP {
-            raw_tab_w.min(TAB_MAX_WIDTH_DIP)
-        } else {
-            (avail_w / count as f32).max(0.0)
-        };
+        let tab_w = raw_tab_w.min(TAB_MAX_WIDTH_DIP);
 
         let active_y = strip_rect.y + TAB_TOP_PAD_DIP;
         let active_h = (strip_rect.height - TAB_TOP_PAD_DIP).max(0.0);
@@ -626,5 +621,22 @@ mod tests {
         let tear = bar.update_drag(tab1_past_mid_x, tab0_center_y + 37.0, screen_pt);
         assert_eq!(tear, TabDragAction::TearOff(1, screen_pt));
         bar.end_drag();
+    }
+
+    #[test]
+    fn test_tab_strip_many_tabs_narrow_width_no_add_button_overlap() {
+        let mut bar = TabBarState::new(Location::Home);
+        for _ in 0..9 {
+            bar.add_tab(Location::ThisPc);
+        }
+        // 10 tabs in a 400 DIP strip forces raw_tab_w < TAB_MIN_WIDTH_DIP.
+        bar.compute_layout(Rect::new(0.0, 0.0, 400.0, 40.0));
+        let last_tab = bar.tab_rects.last().expect("at least one tab");
+        assert!(
+            last_tab.right() <= bar.add_button_rect.x,
+            "last tab right ({}) must not overlap add button left ({})",
+            last_tab.right(),
+            bar.add_button_rect.x
+        );
     }
 }
