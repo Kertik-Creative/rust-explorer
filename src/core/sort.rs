@@ -163,12 +163,13 @@ pub fn build_view_indices(
 }
 
 #[inline]
-fn starts_with_ignore_case(name: &str, query: &str, query_lower: &str) -> bool {
+fn starts_with_ignore_case(name: &str, query: &str, query_lower: &mut Option<String>) -> bool {
     if name.is_ascii() && query.is_ascii() {
         name.len() >= query.len()
             && name.as_bytes()[..query.len()].eq_ignore_ascii_case(query.as_bytes())
     } else {
-        name.to_lowercase().starts_with(query_lower)
+        let q_lower = query_lower.get_or_insert_with(|| query.to_lowercase());
+        name.to_lowercase().starts_with(q_lower.as_str())
     }
 }
 
@@ -183,11 +184,7 @@ pub fn find_typeahead_index(
         return None;
     }
 
-    let query_lower = if query.is_ascii() {
-        String::new()
-    } else {
-        query.to_lowercase()
-    };
+    let mut query_lower: Option<String> = None;
 
     let len = indices.len();
     let start = start_after.checked_add(1).filter(|&s| s < len).unwrap_or(0);
@@ -195,7 +192,7 @@ pub fn find_typeahead_index(
     for offset in 0..len {
         let pos = (start + offset) % len;
         let name = snap.name_str(indices[pos] as usize);
-        if starts_with_ignore_case(name, query, &query_lower) {
+        if starts_with_ignore_case(name, query, &mut query_lower) {
             return Some(pos);
         }
     }
@@ -341,5 +338,26 @@ mod tests {
         assert_eq!(find_typeahead_index(&snap, &indices, "al", 3), Some(0));
         assert_eq!(find_typeahead_index(&snap, &indices, "zzz", 0), None);
         assert_eq!(find_typeahead_index(&snap, &indices, "", 0), None);
+    }
+
+    #[test]
+    fn test_typeahead_ascii_query_with_non_ascii_names() {
+        let mut snap = DirSnapshot::new();
+        for name in ["café.txt", "readme.md", "über.txt", "日本語.txt"] {
+            snap.push_entry(name, "", 10, 1, 1, 0x20, -1, EntryFlags::ARCHIVE);
+        }
+        let indices = build_view_indices(
+            &snap,
+            false,
+            None,
+            SortColumn::Name,
+            SortOrder::Ascending,
+            true,
+        );
+
+        assert_eq!(find_typeahead_index(&snap, &indices, "zzz", 0), None);
+        assert_eq!(find_typeahead_index(&snap, &indices, "re", 2), Some(1));
+        assert_eq!(find_typeahead_index(&snap, &indices, "CA", 1), Some(0));
+        assert_eq!(find_typeahead_index(&snap, &indices, "Ü", 0), Some(2));
     }
 }
