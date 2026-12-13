@@ -1,3 +1,4 @@
+pub mod config;
 pub mod scanner;
 pub mod search;
 pub mod snapshot;
