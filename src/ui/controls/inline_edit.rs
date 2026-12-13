@@ -1,0 +1,866 @@
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
+use windows::Win32::Graphics::Gdi::{
+    CreateFontW, CreateSolidBrush, DeleteObject, InvalidateRect, SetBkColor, SetTextColor,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DEFAULT_QUALITY, FF_DONTCARE, HBRUSH,
+    HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{EM_GETSEL, EM_SETSEL};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SetFocus, VK_ESCAPE, VK_RETURN, VK_TAB,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW,
+    GetWindowTextLengthW, GetWindowTextW, IsWindow, PostMessageW, SendMessageW,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, EN_CHANGE, GWLP_USERDATA, GWLP_WNDPROC,
+    SWP_NOACTIVATE, SWP_NOZORDER, WM_APP, WM_CHAR, WM_COMMAND, WM_CTLCOLOREDIT, WM_KEYDOWN,
+    WM_KILLFOCUS, WM_NCDESTROY, WM_SETFONT, WNDPROC, WS_CHILD, WS_VISIBLE,
+};
+
+use crate::core::snapshot::{split_stem_ext, validate_filename};
+use crate::core::sort::cmp_natural;
+use crate::shell::to_wide_null;
+use crate::ui::layout::Rect;
+use crate::ui::renderer::{SharedGraphics, WindowRenderTarget};
+use crate::ui::theme::{argb_to_color_f, ThemeTokens};
+
+const ES_AUTOHSCROLL_STYLE: u32 = 0x0080;
+
+/// Custom window message posted to the parent HWND when an inline edit event is ready.
+pub const WM_INLINE_EDIT_EVENT: u32 = WM_APP + 0x41;
+
+/// Operating mode for [`InlineEditOverlay`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InlineEditMode {
+    Rename { target_idx: usize, is_dir: bool },
+    AddressBar,
+    SearchBox,
+}
+
+/// Asynchronous result produced by [`InlineEditOverlay`] interaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InlineEditEvent {
+    CommitRename { target_idx: usize, new_name: String },
+    CommitAddress(String),
+    CommitSearch(String),
+    SearchTextChanged(String),
+    ValidationFailed(String),
+    Cancelled,
+}
+
+/// Converts a UTF-8 byte-range stem from [`split_stem_ext`] into UTF-16 code-unit indices
+/// suitable for Win32 `EM_SETSEL`.
+pub fn compute_stem_selection_utf16(name: &str, is_dir: bool) -> (u32, u32) {
+    let (start_b, end_b) = split_stem_ext(name, is_dir);
+    let start_u16 = name[..start_b].encode_utf16().count() as u32;
+    let end_u16 = name[..end_b].encode_utf16().count() as u32;
+    (start_u16, end_u16)
+}
+
+/// Attempts filesystem prefix autocomplete for `Tab` in `InlineEditMode::AddressBar`.
+pub fn autocomplete_path(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let sep_idx = trimmed.rfind(['\\', '/'])?;
+    let parent_dir = PathBuf::from(&trimmed[..=sep_idx]);
+    let prefix = &trimmed[sep_idx + 1..];
+
+    let entries = std::fs::read_dir(&parent_dir).ok()?;
+    let prefix_lower = prefix.to_lowercase();
+    let mut candidates: Vec<(String, bool)> = Vec::new();
+
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if prefix.is_empty() || name.to_lowercase().starts_with(&prefix_lower) {
+            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            candidates.push((name, is_dir));
+        }
+    }
+
+    if candidates.is_empty() {
+        return None;
+    }
+
+    candidates.sort_by(|(a_name, a_dir), (b_name, b_dir)| {
+        b_dir.cmp(a_dir).then_with(|| cmp_natural(a_name, b_name))
+    });
+
+    let (best, is_dir) = &candidates[0];
+    let mut completed = parent_dir.join(best).to_string_lossy().into_owned();
+    if *is_dir && !completed.ends_with('\\') {
+        completed.push('\\');
+    }
+    Some(completed)
+}
+
+fn color_f_to_colorref(c: D2D1_COLOR_F) -> COLORREF {
+    let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let b = (c.b.clamp(0.0, 1.0) * 255.0).round() as u32;
+    COLORREF((b << 16) | (g << 8) | r)
+}
+
+fn dip_rect_to_px(rect: Rect, dpi: u32) -> (i32, i32, i32, i32) {
+    let scale = dpi.max(96) as f32 / 96.0;
+    let x = (rect.x * scale).round() as i32;
+    let y = (rect.y * scale).round() as i32;
+    let w = (rect.width * scale).round().max(1.0) as i32;
+    let h = (rect.height * scale).round().max(1.0) as i32;
+    (x, y, w, h)
+}
+
+fn create_dpi_edit_font(dpi: u32) -> HFONT {
+    let height_px = -((13.5 * dpi.max(96) as f32 / 96.0).round() as i32).max(11);
+    let face = w!("Segoe UI Variable Text");
+    unsafe {
+        CreateFontW(
+            height_px,
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            DEFAULT_QUALITY,
+            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+            face,
+        )
+    }
+}
+
+fn read_hwnd_text(hwnd: HWND) -> String {
+    let len = unsafe { GetWindowTextLengthW(hwnd) };
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; len as usize + 1];
+    let copied = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    if copied <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..copied as usize])
+}
+
+fn set_hwnd_text_and_sel(hwnd: HWND, text: &str, sel_start: u32, sel_end: u32) {
+    let wide = to_wide_null(OsStr::new(text));
+    unsafe {
+        let _ = SetWindowTextW(hwnd, PCWSTR(wide.as_ptr()));
+        let _ = SendMessageW(
+            hwnd,
+            EM_SETSEL,
+            Some(WPARAM(sel_start as usize)),
+            Some(LPARAM(sel_end as isize)),
+        );
+    }
+}
+
+struct OverlayInner {
+    parent: HWND,
+    edit_hwnd: HWND,
+    orig_proc: WNDPROC,
+    mode: InlineEditMode,
+    rect_dip: Rect,
+    dpi: u32,
+    theme: ThemeTokens,
+    bg_brush: HBRUSH,
+    bg_colorref: COLORREF,
+    text_colorref: COLORREF,
+    font: HFONT,
+    validation_error: Option<String>,
+    events: VecDeque<InlineEditEvent>,
+    closing: bool,
+}
+
+impl OverlayInner {
+    fn free_gdi(&mut self) {
+        if !self.bg_brush.is_invalid() {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(self.bg_brush.0));
+            }
+            self.bg_brush = HBRUSH::default();
+        }
+        if !self.font.is_invalid() {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(self.font.0));
+            }
+            self.font = HFONT::default();
+        }
+    }
+
+    fn push_event(&mut self, ev: InlineEditEvent) {
+        self.events.push_back(ev);
+        if !self.parent.is_invalid() {
+            unsafe {
+                let _ = PostMessageW(Some(self.parent), WM_INLINE_EDIT_EVENT, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+impl Drop for OverlayInner {
+    fn drop(&mut self) {
+        self.free_gdi();
+    }
+}
+
+/// Borderless DPI-scaled Win32 `EDIT` child HWND overlay for inline item rename (`F2`),
+/// address-bar text editing with `Tab` path autocomplete, and search input.
+pub struct InlineEditOverlay {
+    inner: Option<Rc<RefCell<OverlayInner>>>,
+}
+
+impl Default for InlineEditOverlay {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InlineEditOverlay {
+    pub fn new() -> Self {
+        Self { inner: None }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(|rc| unsafe { IsWindow(Some(rc.borrow().edit_hwnd)).as_bool() })
+    }
+
+    pub fn hwnd(&self) -> Option<HWND> {
+        self.inner.as_ref().map(|rc| rc.borrow().edit_hwnd)
+    }
+
+    pub fn mode(&self) -> Option<InlineEditMode> {
+        self.inner.as_ref().map(|rc| rc.borrow().mode.clone())
+    }
+
+    pub fn validation_error(&self) -> Option<String> {
+        self.inner
+            .as_ref()
+            .and_then(|rc| rc.borrow().validation_error.clone())
+    }
+
+    pub fn rect_dip(&self) -> Option<Rect> {
+        self.inner.as_ref().map(|rc| rc.borrow().rect_dip)
+    }
+
+    pub fn text(&self) -> String {
+        match &self.inner {
+            Some(rc) => read_hwnd_text(rc.borrow().edit_hwnd),
+            None => String::new(),
+        }
+    }
+
+    /// Pops the next queued [`InlineEditEvent`] produced by Enter/Esc/Tab/Focus loss.
+    pub fn pop_event(&mut self) -> Option<InlineEditEvent> {
+        self.inner
+            .as_ref()
+            .and_then(|rc| rc.borrow_mut().events.pop_front())
+    }
+
+    /// Opens the borderless Win32 `EDIT` child HWND over `rect_dip` on `parent`.
+    pub fn open(
+        &mut self,
+        parent: HWND,
+        rect_dip: Rect,
+        dpi: u32,
+        theme: ThemeTokens,
+        mode: InlineEditMode,
+        initial_text: &str,
+    ) -> Result<(), String> {
+        self.close();
+
+        let hmodule = unsafe { GetModuleHandleW(None) }
+            .map_err(|e| format!("GetModuleHandleW failed: {e}"))?;
+        let hinstance = HINSTANCE(hmodule.0);
+
+        let dpi_safe = dpi.max(96);
+        let (x, y, w, h) = dip_rect_to_px(rect_dip, dpi_safe);
+        let edit_class = w!("EDIT");
+        let wide_init = to_wide_null(OsStr::new(initial_text));
+        let style = WS_CHILD | WS_VISIBLE | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL_STYLE);
+
+        let edit_hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                edit_class,
+                PCWSTR(wide_init.as_ptr()),
+                style,
+                x,
+                y,
+                w,
+                h,
+                Some(parent),
+                None,
+                Some(hinstance),
+                None,
+            )
+        }
+        .map_err(|e| format!("CreateWindowExW(EDIT) failed: {e}"))?;
+
+        let bg_color = theme.address_pill;
+        let bg_colorref = color_f_to_colorref(bg_color);
+        let text_colorref = color_f_to_colorref(theme.text_primary);
+        let bg_brush = unsafe { CreateSolidBrush(bg_colorref) };
+        let font = create_dpi_edit_font(dpi_safe);
+
+        unsafe {
+            let _ = SendMessageW(
+                edit_hwnd,
+                WM_SETFONT,
+                Some(WPARAM(font.0 as usize)),
+                Some(LPARAM(1)),
+            );
+        }
+
+        let (sel_start, sel_end) = match &mode {
+            InlineEditMode::Rename { is_dir, .. } => {
+                compute_stem_selection_utf16(initial_text, *is_dir)
+            }
+            InlineEditMode::AddressBar => (0, u32::MAX),
+            InlineEditMode::SearchBox => {
+                let len = initial_text.encode_utf16().count() as u32;
+                (len, len)
+            }
+        };
+        set_hwnd_text_and_sel(edit_hwnd, initial_text, sel_start, sel_end);
+
+        let inner = Rc::new(RefCell::new(OverlayInner {
+            parent,
+            edit_hwnd,
+            orig_proc: None,
+            mode,
+            rect_dip,
+            dpi: dpi_safe,
+            theme,
+            bg_brush,
+            bg_colorref,
+            text_colorref,
+            font,
+            validation_error: None,
+            events: VecDeque::new(),
+            closing: false,
+        }));
+
+        let raw_ptr = Rc::into_raw(Rc::clone(&inner));
+        unsafe {
+            SetWindowLongPtrW(edit_hwnd, GWLP_USERDATA, raw_ptr as isize);
+            let prev = SetWindowLongPtrW(edit_hwnd, GWLP_WNDPROC, edit_subclass_proc as *const () as isize);
+            inner.borrow_mut().orig_proc = std::mem::transmute::<isize, WNDPROC>(prev);
+            let _ = SetFocus(Some(edit_hwnd));
+        }
+
+        self.inner = Some(inner);
+        Ok(())
+    }
+
+    /// Repositions and rescales the `EDIT` control font on layout or DPI changes.
+    pub fn reposition(&mut self, rect_dip: Rect, dpi: u32) {
+        let Some(rc) = &self.inner else {
+            return;
+        };
+        let dpi_safe = dpi.max(96);
+        let (edit_hwnd, new_font, old_font) = {
+            let mut state = rc.borrow_mut();
+            state.rect_dip = rect_dip;
+            let dpi_changed = state.dpi != dpi_safe;
+            state.dpi = dpi_safe;
+            if dpi_changed {
+                let nf = create_dpi_edit_font(dpi_safe);
+                let of = std::mem::replace(&mut state.font, nf);
+                (state.edit_hwnd, Some(nf), Some(of))
+            } else {
+                (state.edit_hwnd, None, None)
+            }
+        };
+
+        let (x, y, w, h) = dip_rect_to_px(rect_dip, dpi_safe);
+        unsafe {
+            let _ = SetWindowPos(
+                edit_hwnd,
+                None,
+                x,
+                y,
+                w,
+                h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+
+        if let Some(nf) = new_font {
+            unsafe {
+                let _ = SendMessageW(
+                    edit_hwnd,
+                    WM_SETFONT,
+                    Some(WPARAM(nf.0 as usize)),
+                    Some(LPARAM(1)),
+                );
+            }
+        }
+        if let Some(of) = old_font {
+            if !of.is_invalid() {
+                unsafe {
+                    let _ = DeleteObject(HGDIOBJ(of.0));
+                }
+            }
+        }
+    }
+
+    /// Updates cached Win32 GDI brush/colors when the system Light/Dark theme changes.
+    pub fn apply_theme(&mut self, theme: ThemeTokens) {
+        let Some(rc) = &self.inner else {
+            return;
+        };
+        let edit_hwnd = {
+            let mut state = rc.borrow_mut();
+            state.theme = theme;
+            state.bg_colorref = color_f_to_colorref(theme.address_pill);
+            state.text_colorref = color_f_to_colorref(theme.text_primary);
+            let new_brush = unsafe { CreateSolidBrush(state.bg_colorref) };
+            let old_brush = std::mem::replace(&mut state.bg_brush, new_brush);
+            if !old_brush.is_invalid() {
+                unsafe {
+                    let _ = DeleteObject(HGDIOBJ(old_brush.0));
+                }
+            }
+            state.edit_hwnd
+        };
+        unsafe {
+            let _ = InvalidateRect(Some(edit_hwnd), None, true);
+        }
+    }
+
+    /// Handles `WM_CTLCOLOREDIT` and `WM_COMMAND` forwarded from the parent `WndProc`.
+    pub fn handle_parent_message(
+        &mut self,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<LRESULT> {
+        let rc = self.inner.as_ref()?;
+        if msg == WM_CTLCOLOREDIT {
+            let state = rc.borrow();
+            if HWND(lparam.0 as *mut std::ffi::c_void) == state.edit_hwnd {
+                let hdc = HDC(wparam.0 as *mut std::ffi::c_void);
+                unsafe {
+                    SetTextColor(hdc, state.text_colorref);
+                    SetBkColor(hdc, state.bg_colorref);
+                }
+                return Some(LRESULT(state.bg_brush.0 as isize));
+            }
+        }
+
+        if msg == WM_COMMAND {
+            let edit_hwnd = rc.borrow().edit_hwnd;
+            if HWND(lparam.0 as *mut std::ffi::c_void) == edit_hwnd {
+                let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+                if code == EN_CHANGE {
+                    let current = read_hwnd_text(edit_hwnd);
+                    let mut invalidate_parent = None;
+                    {
+                        let mut state = rc.borrow_mut();
+                        match state.mode {
+                            InlineEditMode::Rename { .. } => {
+                                if state.validation_error.is_some() {
+                                    state.validation_error =
+                                        validate_filename(&current).err().map(|e| e.to_string());
+                                    invalidate_parent = Some(state.parent);
+                                }
+                            }
+                            InlineEditMode::SearchBox => {
+                                state.push_event(InlineEditEvent::SearchTextChanged(current));
+                            }
+                            InlineEditMode::AddressBar => {}
+                        }
+                    }
+                    if let Some(parent) = invalidate_parent {
+                        unsafe {
+                            let _ = InvalidateRect(Some(parent), None, false);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Queries the current UTF-16 selection `(start, end)` from the live `EDIT` HWND.
+    pub fn selection_utf16(&self) -> Option<(u32, u32)> {
+        let rc = self.inner.as_ref()?;
+        let edit_hwnd = rc.borrow().edit_hwnd;
+        let mut start: u32 = 0;
+        let mut end: u32 = 0;
+        unsafe {
+            let _ = SendMessageW(
+                edit_hwnd,
+                EM_GETSEL,
+                Some(WPARAM((&mut start as *mut u32) as usize)),
+                Some(LPARAM((&mut end as *mut u32) as isize)),
+            );
+        }
+        Some((start, end))
+    }
+
+    /// Renders a Windows 11 Fluent validation banner below the active `EDIT` box when
+    /// `validate_filename` rejects an illegal rename input.
+    pub fn render_validation_tooltip(
+        &self,
+        rt: &WindowRenderTarget,
+        graphics: &SharedGraphics,
+        theme: &ThemeTokens,
+    ) {
+        let Some(rc) = &self.inner else {
+            return;
+        };
+        let state = rc.borrow();
+        let Some(ref err) = state.validation_error else {
+            return;
+        };
+        let tip_rect = Rect::new(
+            state.rect_dip.x,
+            state.rect_dip.bottom() + 4.0,
+            state.rect_dip.width.max(320.0),
+            32.0,
+        );
+        let bg = if theme.is_dark {
+            argb_to_color_f(0xFF44_2726)
+        } else {
+            argb_to_color_f(0xFFFD_E7E9)
+        };
+        let border = argb_to_color_f(0xFFC4_2B1C);
+        rt.fill_rounded_rect(tip_rect, 6.0, 6.0, bg);
+        rt.draw_rounded_rect(tip_rect, 6.0, 6.0, border, 1.0);
+        rt.draw_text(
+            err,
+            &graphics.text_small,
+            tip_rect.inset(10.0, 2.0),
+            theme.text_primary,
+        );
+    }
+
+    pub fn close(&mut self) {
+        if let Some(rc) = self.inner.take() {
+            let hwnd = {
+                let mut state = rc.borrow_mut();
+                state.closing = true;
+                state.edit_hwnd
+            };
+            if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for InlineEditOverlay {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+unsafe extern "system" fn edit_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let user_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<OverlayInner>;
+    if user_ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    let inner_rc = unsafe { &*user_ptr };
+    let orig_proc = inner_rc.borrow().orig_proc;
+
+    match msg {
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u16;
+            if vk == VK_RETURN.0 {
+                let text = read_hwnd_text(hwnd);
+                let invalidate_parent = {
+                    let mut state = inner_rc.borrow_mut();
+                    let mode = state.mode.clone();
+                    match mode {
+                        InlineEditMode::Rename { target_idx, .. } => match validate_filename(&text) {
+                            Ok(()) => {
+                                state.validation_error = None;
+                                state.push_event(InlineEditEvent::CommitRename {
+                                    target_idx,
+                                    new_name: text,
+                                });
+                                None
+                            }
+                            Err(err) => {
+                                let msg_str = err.to_string();
+                                state.validation_error = Some(msg_str.clone());
+                                state.push_event(InlineEditEvent::ValidationFailed(msg_str));
+                                Some(state.parent)
+                            }
+                        },
+                        InlineEditMode::AddressBar => {
+                            state.push_event(InlineEditEvent::CommitAddress(text));
+                            None
+                        }
+                        InlineEditMode::SearchBox => {
+                            state.push_event(InlineEditEvent::CommitSearch(text));
+                            None
+                        }
+                    }
+                };
+                if let Some(parent) = invalidate_parent {
+                    unsafe {
+                        let _ = InvalidateRect(Some(parent), None, false);
+                    }
+                }
+                return LRESULT(0);
+            } else if vk == VK_ESCAPE.0 {
+                let mut state = inner_rc.borrow_mut();
+                state.push_event(InlineEditEvent::Cancelled);
+                return LRESULT(0);
+            } else if vk == VK_TAB.0 {
+                let is_addr = matches!(inner_rc.borrow().mode, InlineEditMode::AddressBar);
+                if is_addr {
+                    let current = read_hwnd_text(hwnd);
+                    if let Some(completed) = autocomplete_path(&current) {
+                        let end = completed.encode_utf16().count() as u32;
+                        set_hwnd_text_and_sel(hwnd, &completed, end, end);
+                    }
+                    return LRESULT(0);
+                }
+            }
+        }
+        WM_CHAR => {
+            let ch = wparam.0 as u32;
+            if ch == b'\r' as u32 || ch == b'\n' as u32 || ch == 0x1B || ch == b'\t' as u32 {
+                return LRESULT(0);
+            }
+        }
+        WM_KILLFOCUS => {
+            if let Ok(mut state) = inner_rc.try_borrow_mut() {
+                if !state.closing {
+                    state.push_event(InlineEditEvent::Cancelled);
+                }
+            }
+        }
+        WM_NCDESTROY => {
+            unsafe {
+                if let Some(proc_fn) = orig_proc {
+                    SetWindowLongPtrW(hwnd, GWLP_WNDPROC, proc_fn as usize as isize);
+                }
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+            let res = unsafe { CallWindowProcW(orig_proc, hwnd, msg, wparam, lparam) };
+            unsafe {
+                drop(Rc::from_raw(user_ptr));
+            }
+            return res;
+        }
+        _ => {}
+    }
+
+    unsafe { CallWindowProcW(orig_proc, hwnd, msg, wparam, lparam) }
+}
+
+/// Formats a [`Location`] as an editable address-bar string.
+pub fn format_location_for_edit(loc: &crate::core::snapshot::Location) -> String {
+    match loc {
+        crate::core::snapshot::Location::Home => "Home".to_string(),
+        crate::core::snapshot::Location::ThisPc => "This PC".to_string(),
+        crate::core::snapshot::Location::RecycleBin => "Recycle Bin".to_string(),
+        crate::core::snapshot::Location::Path(p) => p.to_string_lossy().into_owned(),
+    }
+}
+
+/// Parses an address-bar string into a [`Location`], supporting virtual names and existing/drive paths.
+pub fn parse_address_input(raw: &str) -> Option<crate::core::snapshot::Location> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    match s.to_ascii_lowercase().as_str() {
+        "home" => Some(crate::core::snapshot::Location::Home),
+        "this pc" => Some(crate::core::snapshot::Location::ThisPc),
+        "recycle bin" => Some(crate::core::snapshot::Location::RecycleBin),
+        _ => {
+            let mut p = PathBuf::from(s);
+            if s.len() == 2 && s.as_bytes()[1] == b':' {
+                p = PathBuf::from(format!("{s}\\"));
+            }
+            if Path::new(&p).is_absolute() {
+                Some(crate::core::snapshot::Location::Path(p))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::snapshot::{FilenameError, Location};
+    use crate::shell::StaComGuard;
+    use crate::ui::window::{ExplorerWindowHost, NoopWindowHandler, WindowConfig};
+
+    #[test]
+    fn test_inline_edit_stem_selection_and_validation() {
+        assert_eq!(compute_stem_selection_utf16("report.pdf", false), (0, 6));
+        assert_eq!(compute_stem_selection_utf16(".gitignore", false), (0, 10));
+        assert_eq!(compute_stem_selection_utf16("my.folder", true), (0, 9));
+        // Multi-byte UTF-8 vs UTF-16 code units ("é" is 2 UTF-8 bytes, 1 UTF-16 code unit).
+        assert_eq!(compute_stem_selection_utf16("café.txt", false), (0, 4));
+
+        assert!(validate_filename("valid_file.txt").is_ok());
+        assert_eq!(
+            validate_filename("bad:name.txt"),
+            Err(FilenameError::IllegalChar(':'))
+        );
+        assert_eq!(
+            validate_filename("CON.txt"),
+            Err(FilenameError::ReservedName("CON".to_string()))
+        );
+    }
+
+    #[test]
+    fn test_inline_edit_address_autocomplete() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("AlphaDir")).expect("mkdir");
+        std::fs::create_dir(dir.path().join("AlphaTwo")).expect("mkdir");
+        std::fs::write(dir.path().join("AlphaFile.txt"), b"x").expect("write");
+
+        let partial = format!("{}\\alp", dir.path().display());
+        let completed = autocomplete_path(&partial).expect("should autocomplete");
+        assert!(
+            completed.ends_with("AlphaDir\\"),
+            "directories should sort first with trailing backslash, got {completed}"
+        );
+
+        assert_eq!(parse_address_input("This PC"), Some(Location::ThisPc));
+        assert_eq!(
+            parse_address_input("C:"),
+            Some(Location::Path(PathBuf::from(r"C:\")))
+        );
+    }
+
+    #[test]
+    fn test_inline_edit_hwnd_lifecycle_and_reposition() {
+        let _com = StaComGuard::init().expect("STA COM");
+        let graphics = Rc::new(SharedGraphics::new().expect("SharedGraphics"));
+        let host = ExplorerWindowHost::create(
+            graphics,
+            WindowConfig {
+                visible: false,
+                width_dip: 640.0,
+                height_dip: 480.0,
+                ..Default::default()
+            },
+            Box::new(NoopWindowHandler),
+        )
+        .expect("host");
+
+        let mut overlay = InlineEditOverlay::new();
+        overlay
+            .open(
+                host.hwnd(),
+                Rect::new(24.0, 140.0, 220.0, 24.0),
+                96,
+                host.theme(),
+                InlineEditMode::Rename {
+                    target_idx: 3,
+                    is_dir: false,
+                },
+                ".gitignore",
+            )
+            .expect("open dotfile rename");
+        assert!(overlay.is_open());
+        assert_eq!(overlay.text(), ".gitignore");
+        assert_eq!(overlay.selection_utf16(), Some((0, 10)));
+
+        overlay
+            .open(
+                host.hwnd(),
+                Rect::new(24.0, 140.0, 220.0, 24.0),
+                96,
+                host.theme(),
+                InlineEditMode::Rename {
+                    target_idx: 4,
+                    is_dir: false,
+                },
+                "report.pdf",
+            )
+            .expect("open normal file rename");
+        assert_eq!(overlay.selection_utf16(), Some((0, 6)));
+
+        overlay.reposition(Rect::new(40.0, 150.0, 240.0, 26.0), 144);
+        assert_eq!(overlay.rect_dip(), Some(Rect::new(40.0, 150.0, 240.0, 26.0)));
+
+        // Illegal rename on Enter emits ValidationFailed and stays open.
+        let edit_hwnd = overlay.hwnd().expect("edit hwnd");
+        set_hwnd_text_and_sel(edit_hwnd, "bad:name.txt", 0, 0);
+        unsafe {
+            let _ = SendMessageW(
+                edit_hwnd,
+                WM_KEYDOWN,
+                Some(WPARAM(VK_RETURN.0 as usize)),
+                Some(LPARAM(0)),
+            );
+        }
+        assert!(overlay.is_open());
+        assert!(overlay.validation_error().is_some());
+        assert!(matches!(
+            overlay.pop_event(),
+            Some(InlineEditEvent::ValidationFailed(_))
+        ));
+
+        // Valid rename on Enter emits CommitRename.
+        set_hwnd_text_and_sel(edit_hwnd, "good_name.txt", 0, 0);
+        unsafe {
+            let _ = SendMessageW(
+                edit_hwnd,
+                WM_KEYDOWN,
+                Some(WPARAM(VK_RETURN.0 as usize)),
+                Some(LPARAM(0)),
+            );
+        }
+        assert_eq!(
+            overlay.pop_event(),
+            Some(InlineEditEvent::CommitRename {
+                target_idx: 4,
+                new_name: "good_name.txt".to_string()
+            })
+        );
+
+        // Escape emits Cancelled.
+        unsafe {
+            let _ = SendMessageW(
+                edit_hwnd,
+                WM_KEYDOWN,
+                Some(WPARAM(VK_ESCAPE.0 as usize)),
+                Some(LPARAM(0)),
+            );
+        }
+        assert_eq!(overlay.pop_event(), Some(InlineEditEvent::Cancelled));
+
+        overlay.close();
+        assert!(!overlay.is_open());
+        unsafe {
+            let _ = DestroyWindow(host.hwnd());
+        }
+    }
+}
