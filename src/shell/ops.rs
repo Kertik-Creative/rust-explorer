@@ -89,12 +89,44 @@ pub fn shell_open_network(hwnd: HWND) -> Result<(), String> {
         .map_err(|e| format!("ShellExecuteExW(NetworkPlacesFolder) failed: {e}"))
 }
 
+fn quote_win32_arg(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 4);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            out.push(ch);
+            backslashes = 0;
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+fn format_wt_params(dir: &Path) -> String {
+    let dir_str = dir.to_string_lossy();
+    format!("-d {}", quote_win32_arg(&dir_str))
+}
+
 /// Opens Windows Terminal (`wt.exe`) in `dir`, falling back to `powershell.exe` if unavailable.
 pub fn shell_open_terminal(hwnd: HWND, dir: &Path) -> Result<(), String> {
     ensure_filesystem_path(dir)?;
     let wide_dir = to_wide_null(dir.as_os_str());
-    let dir_str = dir.to_string_lossy();
-    let wt_params = format!("-d \"{dir_str}\"");
+    let wt_params = format_wt_params(dir);
     let wide_wt_params = to_wide_null(OsStr::new(&wt_params));
 
     let mut sei_wt = SHELLEXECUTEINFOW {
@@ -314,5 +346,40 @@ mod tests {
         assert!(guard_location_for_file_op(&Location::ThisPc).is_err());
         assert!(guard_location_for_file_op(&Location::RecycleBin).is_err());
         assert!(op_new_file(Path::new("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"), "a.txt").is_err());
+    }
+
+    fn parse_win32_cmdline(cmdline: &str) -> Vec<String> {
+        use windows::Win32::Foundation::{LocalFree, HLOCAL};
+        use windows::Win32::UI::Shell::CommandLineToArgvW;
+
+        let wide = to_wide_null(OsStr::new(cmdline));
+        let mut argc = 0i32;
+        let argv = unsafe { CommandLineToArgvW(PCWSTR(wide.as_ptr()), &mut argc) };
+        assert!(!argv.is_null(), "CommandLineToArgvW failed");
+        let mut out = Vec::with_capacity(argc as usize);
+        for idx in 0..argc as isize {
+            let ptr = unsafe { *argv.offset(idx) };
+            let mut len = 0usize;
+            unsafe {
+                while *ptr.0.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(ptr.0, len);
+                out.push(String::from_utf16_lossy(slice));
+            }
+        }
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(argv.cast())));
+        }
+        out
+    }
+
+    #[test]
+    fn test_format_wt_params_escapes_trailing_backslashes() {
+        for raw in [r"C:\", r"C:\Users\foo\", r"C:\Users\My Folder"] {
+            let params = format_wt_params(Path::new(raw));
+            let args = parse_win32_cmdline(&format!("wt.exe {params}"));
+            assert_eq!(args, vec!["wt.exe", "-d", raw]);
+        }
     }
 }

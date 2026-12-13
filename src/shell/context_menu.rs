@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::path::PathBuf;
 
@@ -41,21 +42,27 @@ impl Drop for MenuGuard {
     }
 }
 
-struct ActiveMenuReset<'a>(&'a mut ContextMenuHost);
+struct ActiveMenuReset<'a>(&'a ContextMenuHost);
 
 impl Drop for ActiveMenuReset<'_> {
     fn drop(&mut self) {
-        self.0.active_cm2 = None;
-        self.0.active_cm3 = None;
+        let mut active = self.0.active.borrow_mut();
+        active.cm2 = None;
+        active.cm3 = None;
     }
+}
+
+#[derive(Default)]
+struct ActiveMenu {
+    cm2: Option<IContextMenu2>,
+    cm3: Option<IContextMenu3>,
 }
 
 /// Hosts native Windows Shell `IContextMenu` / `IContextMenu2` / `IContextMenu3` popups for
 /// filesystem items, forwarding owner-draw and submenu messages during `TrackPopupMenuEx`.
 #[derive(Default)]
 pub struct ContextMenuHost {
-    active_cm2: Option<IContextMenu2>,
-    active_cm3: Option<IContextMenu3>,
+    active: RefCell<ActiveMenu>,
 }
 
 impl ContextMenuHost {
@@ -65,7 +72,7 @@ impl ContextMenuHost {
 
     /// Guards virtual locations (`Home`, `ThisPc`, `RecycleBin`) before opening a path context menu.
     pub fn popup_for_location(
-        &mut self,
+        &self,
         hwnd: HWND,
         location: &Location,
         paths: &[PathBuf],
@@ -77,7 +84,7 @@ impl ContextMenuHost {
 
     /// Displays the Windows Shell context menu for `paths` at `screen_pt` and invokes the selected verb.
     pub fn popup_for_paths(
-        &mut self,
+        &self,
         hwnd: HWND,
         paths: &[PathBuf],
         screen_pt: POINT,
@@ -126,8 +133,11 @@ impl ContextMenuHost {
             .ok()
             .map_err(|e| format!("IContextMenu::QueryContextMenu failed: {e}"))?;
 
-        self.active_cm3 = cm.cast::<IContextMenu3>().ok();
-        self.active_cm2 = cm.cast::<IContextMenu2>().ok();
+        {
+            let mut active = self.active.borrow_mut();
+            active.cm3 = cm.cast::<IContextMenu3>().ok();
+            active.cm2 = cm.cast::<IContextMenu2>().ok();
+        }
 
         let cmd = {
             let _reset = ActiveMenuReset(self);
@@ -165,7 +175,7 @@ impl ContextMenuHost {
     /// Forwards menu lifecycle/owner-draw messages (`WM_INITMENUPOPUP`, `WM_DRAWITEM`,
     /// `WM_MEASUREITEM`, `WM_MENUCHAR`) to the active `IContextMenu3`/`IContextMenu2` instance.
     pub fn handle_menu_message(
-        &mut self,
+        &self,
         _hwnd: HWND,
         msg: u32,
         wparam: WPARAM,
@@ -178,13 +188,18 @@ impl ContextMenuHost {
             return None;
         }
 
-        if let Some(cm3) = &self.active_cm3 {
+        let (cm3, cm2) = {
+            let active = self.active.borrow();
+            (active.cm3.clone(), active.cm2.clone())
+        };
+
+        if let Some(cm3) = cm3 {
             let mut result = LRESULT(0);
             if unsafe { cm3.HandleMenuMsg2(msg, wparam, lparam, Some(&mut result)) }.is_ok() {
                 return Some(result);
             }
         }
-        if let Some(cm2) = &self.active_cm2 {
+        if let Some(cm2) = cm2 {
             if msg != WM_MENUCHAR && unsafe { cm2.HandleMenuMsg(msg, wparam, lparam) }.is_ok() {
                 return Some(LRESULT(0));
             }
@@ -199,7 +214,7 @@ mod tests {
 
     #[test]
     fn test_context_menu_rejects_virtual_locations() {
-        let mut host = ContextMenuHost::new();
+        let host = ContextMenuHost::new();
         let pt = POINT { x: 0, y: 0 };
         let err_home = host
             .popup_for_location(HWND::default(), &Location::Home, &[], pt)
@@ -213,5 +228,120 @@ mod tests {
 
         let err_empty = host.popup_for_paths(HWND::default(), &[], pt).unwrap_err();
         assert!(err_empty.contains("empty"));
+    }
+
+    #[test]
+    fn test_context_menu_host_allows_shared_ref_for_reentrant_wndproc() {
+        use std::rc::Rc;
+        use windows::core::{implement, HRESULT, PSTR};
+        use windows::Win32::Foundation::E_NOTIMPL;
+        use windows::Win32::UI::Shell::{IContextMenu2_Impl, IContextMenu3_Impl, IContextMenu_Impl};
+
+        #[implement(IContextMenu3)]
+        struct MockReentrantMenu {
+            host: Rc<ContextMenuHost>,
+        }
+
+        impl IContextMenu_Impl for MockReentrantMenu_Impl {
+            fn QueryContextMenu(
+                &self,
+                _hmenu: HMENU,
+                _indexmenu: u32,
+                _idcmdfirst: u32,
+                _idcmdlast: u32,
+                _uflags: u32,
+            ) -> HRESULT {
+                E_NOTIMPL
+            }
+
+            fn InvokeCommand(&self, _pici: *const CMINVOKECOMMANDINFO) -> windows::core::Result<()> {
+                Err(E_NOTIMPL.into())
+            }
+
+            fn GetCommandString(
+                &self,
+                _idcmd: usize,
+                _utype: u32,
+                _preserved: *const u32,
+                _pszname: PSTR,
+                _cchmax: u32,
+            ) -> windows::core::Result<()> {
+                Err(E_NOTIMPL.into())
+            }
+        }
+
+        impl IContextMenu2_Impl for MockReentrantMenu_Impl {
+            fn HandleMenuMsg(
+                &self,
+                _umsg: u32,
+                _wparam: WPARAM,
+                _lparam: LPARAM,
+            ) -> windows::core::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl IContextMenu3_Impl for MockReentrantMenu_Impl {
+            fn HandleMenuMsg2(
+                &self,
+                umsg: u32,
+                _wparam: WPARAM,
+                _lparam: LPARAM,
+                presult: *mut LRESULT,
+            ) -> windows::core::Result<()> {
+                assert!(
+                    self.host.active.try_borrow_mut().is_ok(),
+                    "RefCell borrow must not be held across COM HandleMenuMsg2"
+                );
+                if umsg == WM_INITMENUPOPUP {
+                    let nested = self.host.handle_menu_message(
+                        HWND::default(),
+                        WM_MENUCHAR,
+                        WPARAM(1),
+                        LPARAM(2),
+                    );
+                    assert_eq!(nested, Some(LRESULT(77)));
+                    if !presult.is_null() {
+                        unsafe { *presult = LRESULT(99) };
+                    }
+                    Ok(())
+                } else if umsg == WM_MENUCHAR {
+                    if !presult.is_null() {
+                        unsafe { *presult = LRESULT(77) };
+                    }
+                    Ok(())
+                } else {
+                    Err(E_NOTIMPL.into())
+                }
+            }
+        }
+
+        let host = Rc::new(ContextMenuHost::new());
+        let pt = POINT { x: 0, y: 0 };
+        assert!(host
+            .popup_for_location(HWND::default(), &Location::Home, &[], pt)
+            .is_err());
+        assert!(host.popup_for_paths(HWND::default(), &[], pt).is_err());
+        assert_eq!(
+            host.handle_menu_message(HWND::default(), WM_INITMENUPOPUP, WPARAM(0), LPARAM(0)),
+            None
+        );
+
+        let cm3: IContextMenu3 = MockReentrantMenu {
+            host: Rc::clone(&host),
+        }
+        .into();
+        {
+            let mut active = host.active.borrow_mut();
+            active.cm3 = Some(cm3);
+        }
+
+        let res = {
+            let _reset = ActiveMenuReset(&host);
+            host.handle_menu_message(HWND::default(), WM_INITMENUPOPUP, WPARAM(0), LPARAM(0))
+        };
+        assert_eq!(res, Some(LRESULT(99)));
+        assert!(host.active.borrow().cm3.is_none());
+        assert!(host.active.borrow().cm2.is_none());
     }
 }

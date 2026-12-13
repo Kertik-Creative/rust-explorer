@@ -239,6 +239,10 @@ impl Default for IconAndThumbCache {
 
 impl IconAndThumbCache {
     pub fn new() -> Self {
+        Self::with_worker_count(WORKER_THREAD_COUNT)
+    }
+
+    fn with_worker_count(worker_count: usize) -> Self {
         let state = Arc::new(SharedState {
             generation: AtomicU64::new(1),
             next_image_id: AtomicU64::new(1),
@@ -252,8 +256,8 @@ impl IconAndThumbCache {
             condvar: Condvar::new(),
         });
 
-        let mut workers = Vec::with_capacity(WORKER_THREAD_COUNT);
-        for idx in 0..WORKER_THREAD_COUNT {
+        let mut workers = Vec::with_capacity(worker_count);
+        for idx in 0..worker_count {
             let shared = Arc::clone(&state);
             let handle = thread::Builder::new()
                 .name(format!("shell-thumb-sta-{idx}"))
@@ -271,7 +275,19 @@ impl IconAndThumbCache {
 
     /// Advances the monotonic generation token, canceling any older queued extraction requests.
     pub fn bump_generation(&self) -> u64 {
-        self.state.generation.fetch_add(1, Ordering::AcqRel) + 1
+        let mut guard = self.state.inner.lock().expect("icon cache mutex poisoned");
+        let new_gen = self.state.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let inner = &mut *guard;
+        inner.queue.retain(|req| req.generation >= new_gen);
+        inner.in_flight.clear();
+        for req in &inner.queue {
+            inner.in_flight.insert(RequestKey {
+                path: req.path.clone(),
+                size: req.size,
+                icon_only: req.icon_only,
+            });
+        }
+        new_gen
     }
 
     /// Queries the Windows shell system icon list index for `path`.
@@ -368,7 +384,7 @@ impl IconAndThumbCache {
         };
 
         let mut guard = self.state.inner.lock().expect("icon cache mutex poisoned");
-        if guard.shutdown {
+        if guard.shutdown || generation < self.current_generation() {
             return;
         }
         if !icon_only && guard.thumbnails.get(&(key.path.clone(), size)).is_some() {
@@ -399,7 +415,11 @@ impl IconAndThumbCache {
 impl Drop for IconAndThumbCache {
     fn drop(&mut self) {
         {
-            let mut guard = self.state.inner.lock().expect("icon cache mutex poisoned");
+            let mut guard = self
+                .state
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             guard.shutdown = true;
             guard.queue.clear();
             guard.in_flight.clear();
@@ -700,5 +720,34 @@ mod tests {
         let g1 = cache.current_generation();
         let g2 = cache.bump_generation();
         assert_eq!(g2, g1 + 1);
+    }
+
+    #[test]
+    fn test_bump_generation_clears_stale_inflight_and_allows_reenqueue() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let txt_path = dir.path().join("sample.txt");
+        std::fs::write(&txt_path, b"hello").expect("write sample.txt");
+
+        let cache = IconAndThumbCache::with_worker_count(0);
+        let g1 = cache.current_generation();
+        cache.request_thumbnail(&txt_path, IconSizeBucket::Large48, g1, None, 0);
+
+        let g2 = cache.bump_generation();
+        cache.request_thumbnail(&txt_path, IconSizeBucket::Large48, g2, None, 0);
+
+        let (queue_len, first_gen, in_flight_len) = {
+            let guard = cache.state.inner.lock().expect("lock");
+            (
+                guard.queue.len(),
+                guard.queue.front().map(|r| r.generation),
+                guard.in_flight.len(),
+            )
+        };
+        assert_eq!(
+            queue_len, 1,
+            "stale gen-1 request should be pruned and gen-2 request enqueued"
+        );
+        assert_eq!(first_gen, Some(g2));
+        assert_eq!(in_flight_len, 1);
     }
 }
