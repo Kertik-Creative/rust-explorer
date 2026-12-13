@@ -239,11 +239,8 @@ impl DirSnapshot {
     fn slice_utf8(&self, off: u32, len: u16) -> &str {
         let start = off as usize;
         let end = start + usize::from(len);
-        let bytes = &self.utf8_slab[start..end];
-        debug_assert!(std::str::from_utf8(bytes).is_ok());
-        // SAFETY: `utf8_slab` only receives valid UTF-8 `&str` byte slices and
-        // `ext_off..ext_off+ext_len` always starts immediately after an ASCII `.` byte.
-        unsafe { std::str::from_utf8_unchecked(bytes) }
+        std::str::from_utf8(&self.utf8_slab[start..end])
+            .expect("DirSnapshot utf8_slab invariant violated")
     }
 
     #[inline]
@@ -289,8 +286,8 @@ impl DirSnapshot {
         &self.entries[idx]
     }
 
-    pub fn entry_mut(&mut self, idx: usize) -> &mut FileEntry {
-        &mut self.entries[idx]
+    pub fn set_icon_index(&mut self, idx: usize, icon_index: i32) {
+        self.entries[idx].icon_index = icon_index;
     }
 
     pub fn utf8_slab(&self) -> &[u8] {
@@ -448,6 +445,9 @@ mod tests {
         assert_eq!(snap.name_str(99), "item_099.txt");
         assert_eq!(snap.ext_str(99), "txt");
         assert_eq!(snap.rel_path_str(99), "sub\\item_099.txt");
+
+        snap.set_icon_index(0, 42);
+        assert_eq!(snap.entry(0).icon_index, 42);
 
         // Verify contiguous slab offsets never overlap and respect slab bounds.
         assert!(snap.utf8_slab().len() >= 100 * 8);
