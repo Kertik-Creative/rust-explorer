@@ -1,0 +1,278 @@
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread::{self, JoinHandle};
+
+use serde::{Deserialize, Serialize};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_BROKEN_PIPE, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE,
+    INVALID_HANDLE_VALUE,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE, FILE_SHARE_NONE,
+    OPEN_EXISTING, PIPE_ACCESS_INBOUND,
+};
+use windows::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW, PIPE_READMODE_BYTE,
+    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+};
+use windows_core::PCWSTR;
+
+use crate::shell::to_wide_null;
+
+/// Default Win32 named pipe for single-instance `rust-explorer` IPC activation.
+pub const DEFAULT_IPC_PIPE_NAME: &str = r"\\.\pipe\rust-explorer-ipc-v1";
+const MAX_IPC_PAYLOAD_BYTES: usize = 64 * 1024;
+const PIPE_WAIT_TIMEOUT_MS: u32 = 1500;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct IpcOpenMessage {
+    path: Option<PathBuf>,
+}
+
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && self.0 != INVALID_HANDLE_VALUE {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Handle for a running named-pipe IPC server that stops and joins cleanly on drop.
+pub struct IpcServerHandle {
+    pipe_name: String,
+    shutdown: Arc<AtomicBool>,
+    join_handle: Option<JoinHandle<()>>,
+}
+
+impl Drop for IpcServerHandle {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        // Connect briefly to wake any blocked `ConnectNamedPipe` on the server thread.
+        let _ = open_pipe_client(&self.pipe_name);
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Attempts to forward an optional directory path to an existing `rust-explorer` instance.
+pub fn try_send_ipc_open(path: Option<&Path>) -> bool {
+    try_send_ipc_open_to(DEFAULT_IPC_PIPE_NAME, path)
+}
+
+/// Attempts to forward an optional directory path to a named pipe at `pipe_name`.
+pub fn try_send_ipc_open_to(pipe_name: &str, path: Option<&Path>) -> bool {
+    let payload = match serde_json::to_vec(&IpcOpenMessage {
+        path: path.map(Path::to_path_buf),
+    }) {
+        Ok(bytes) => bytes,
+        Err(_) => return false,
+    };
+    if payload.len() > MAX_IPC_PAYLOAD_BYTES {
+        return false;
+    }
+
+    let Some(pipe) = open_pipe_client(pipe_name) else {
+        return false;
+    };
+
+    let mut written: u32 = 0;
+    let ok = unsafe { WriteFile(pipe.0, Some(&payload), Some(&mut written), None) }.is_ok();
+    ok && written as usize == payload.len()
+}
+
+/// Starts the background named-pipe IPC server on the default pipe name.
+pub fn start_ipc_server(on_open: Box<dyn Fn(Option<PathBuf>) + Send>) {
+    let handle = start_ipc_server_on(DEFAULT_IPC_PIPE_NAME, on_open);
+    std::mem::forget(handle);
+}
+
+/// Starts a background named-pipe IPC server on `pipe_name` and returns a handle that stops it on drop.
+pub fn start_ipc_server_on(
+    pipe_name: &str,
+    on_open: Box<dyn Fn(Option<PathBuf>) + Send>,
+) -> IpcServerHandle {
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let thread_shutdown = Arc::clone(&shutdown);
+    let thread_pipe_name = pipe_name.to_string();
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<bool>(1);
+
+    let join_handle = thread::Builder::new()
+        .name("rust-explorer-ipc-server".to_string())
+        .spawn(move || {
+            run_pipe_server(&thread_pipe_name, thread_shutdown, ready_tx, on_open);
+        })
+        .expect("failed to spawn IPC server thread");
+
+    let _ = ready_rx.recv();
+
+    IpcServerHandle {
+        pipe_name: pipe_name.to_string(),
+        shutdown,
+        join_handle: Some(join_handle),
+    }
+}
+
+fn open_pipe_client(pipe_name: &str) -> Option<OwnedHandle> {
+    let wide = to_wide_null(OsStr::new(pipe_name));
+    for attempt in 0..3 {
+        let handle = unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                FILE_GENERIC_WRITE.0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        };
+        match handle {
+            Ok(h) if !h.is_invalid() && h != INVALID_HANDLE_VALUE => return Some(OwnedHandle(h)),
+            _ => {
+                let err = unsafe { GetLastError() };
+                if err == ERROR_PIPE_BUSY && attempt < 2 {
+                    let _ = unsafe { WaitNamedPipeW(PCWSTR(wide.as_ptr()), PIPE_WAIT_TIMEOUT_MS) };
+                    continue;
+                }
+                return None;
+            }
+        }
+    }
+    None
+}
+
+fn run_pipe_server(
+    pipe_name: &str,
+    shutdown: Arc<AtomicBool>,
+    ready_tx: mpsc::SyncSender<bool>,
+    on_open: Box<dyn Fn(Option<PathBuf>) + Send>,
+) {
+    let wide = to_wide_null(OsStr::new(pipe_name));
+    let pipe_raw = unsafe {
+        CreateNamedPipeW(
+            PCWSTR(wide.as_ptr()),
+            PIPE_ACCESS_INBOUND,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            PIPE_UNLIMITED_INSTANCES,
+            4096,
+            4096,
+            0,
+            None,
+        )
+    };
+    if pipe_raw.is_invalid() || pipe_raw == INVALID_HANDLE_VALUE {
+        let _ = ready_tx.send(false);
+        return;
+    }
+    let pipe = OwnedHandle(pipe_raw);
+    let _ = ready_tx.send(true);
+
+    while !shutdown.load(Ordering::Acquire) {
+        let connected = match unsafe { ConnectNamedPipe(pipe.0, None) } {
+            Ok(()) => true,
+            Err(_) => {
+                let err = unsafe { GetLastError() };
+                err == ERROR_PIPE_CONNECTED
+            }
+        };
+        if !connected {
+            continue;
+        }
+
+        if !shutdown.load(Ordering::Acquire) {
+            if let Some(msg) = read_ipc_message(pipe.0) {
+                on_open(msg.path);
+            }
+        }
+
+        unsafe {
+            let _ = DisconnectNamedPipe(pipe.0);
+        }
+    }
+}
+
+fn read_ipc_message(pipe: HANDLE) -> Option<IpcOpenMessage> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+
+    loop {
+        let mut bytes_read: u32 = 0;
+        let res = unsafe { ReadFile(pipe, Some(&mut chunk), Some(&mut bytes_read), None) };
+        match res {
+            Ok(()) => {
+                if bytes_read == 0 {
+                    break;
+                }
+                let take = bytes_read as usize;
+                if buf.len().saturating_add(take) > MAX_IPC_PAYLOAD_BYTES {
+                    return None;
+                }
+                buf.extend_from_slice(&chunk[..take]);
+            }
+            Err(_) => {
+                let err = unsafe { GetLastError() };
+                if err == ERROR_BROKEN_PIPE {
+                    break;
+                }
+                return None;
+            }
+        }
+    }
+
+    if buf.is_empty() {
+        return None;
+    }
+    serde_json::from_slice::<IpcOpenMessage>(&buf).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn test_ipc_named_pipe_roundtrip() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let pipe_name = format!(
+            r"\\.\pipe\rust-explorer-test-{}-{nonce}",
+            std::process::id()
+        );
+
+        let (tx, rx) = mpsc::channel::<Option<PathBuf>>();
+        let _server = start_ipc_server_on(
+            &pipe_name,
+            Box::new(move |incoming| {
+                let _ = tx.send(incoming);
+            }),
+        );
+
+        let expected = PathBuf::from(r"C:\Windows\System32");
+        assert!(
+            try_send_ipc_open_to(&pipe_name, Some(&expected)),
+            "client should connect and send path to isolated test pipe"
+        );
+        let received = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("server callback should receive path");
+        assert_eq!(received, Some(expected));
+
+        assert!(
+            try_send_ipc_open_to(&pipe_name, None),
+            "client should connect and send None path"
+        );
+        let received_none = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("server callback should receive None");
+        assert_eq!(received_none, None);
+    }
+}
