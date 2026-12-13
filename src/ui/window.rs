@@ -1,7 +1,8 @@
 use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::rc::Rc;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -17,7 +18,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::{
-    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
@@ -177,6 +179,74 @@ struct WindowInner {
     handler: Box<dyn WindowEventHandler>,
 }
 
+struct ThunkBox<T> {
+    payload: T,
+    released: Arc<AtomicBool>,
+}
+
+/// Ownership guard for a raw `ThunkBox` pointer passed into `CreateWindowExW`.
+/// Ensures the allocation is freed exactly once even if `CreateWindowExW` fails after
+/// `WM_NCCREATE`/`WM_NCDESTROY` have already run.
+struct ThunkGuard<T> {
+    ptr: *mut ThunkBox<T>,
+    released: Arc<AtomicBool>,
+    disarmed: bool,
+}
+
+impl<T> ThunkGuard<T> {
+    fn new(payload: T) -> (Self, *mut ThunkBox<T>) {
+        let released = Arc::new(AtomicBool::new(false));
+        let ptr = Box::into_raw(Box::new(ThunkBox {
+            payload,
+            released: Arc::clone(&released),
+        }));
+        (
+            Self {
+                ptr,
+                released,
+                disarmed: false,
+            },
+            ptr,
+        )
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl<T> Drop for ThunkGuard<T> {
+    fn drop(&mut self) {
+        if !self.disarmed && !self.released.swap(true, Ordering::AcqRel) {
+            unsafe {
+                drop(Box::from_raw(self.ptr));
+            }
+        }
+    }
+}
+
+unsafe fn reclaim_thunk_box<T>(ptr: *mut ThunkBox<T>) -> bool {
+    if ptr.is_null() {
+        return false;
+    }
+    let already_released = unsafe { (*ptr).released.swap(true, Ordering::AcqRel) };
+    if !already_released {
+        unsafe {
+            drop(Box::from_raw(ptr));
+        }
+        true
+    } else {
+        false
+    }
+}
+
+fn compute_initial_window_size_px(width_dip: f32, height_dip: f32, dpi: u32) -> (i32, i32) {
+    let scale = dpi.max(96) as f32 / 96.0;
+    let width_px = (width_dip.max(MIN_WINDOW_WIDTH_DIP) * scale).round() as i32;
+    let height_px = (height_dip.max(MIN_WINDOW_HEIGHT_DIP) * scale).round() as i32;
+    (width_px.max(1), height_px.max(1))
+}
+
 /// Stored in `GWLP_USERDATA` for `WndProc` dispatch. `menu_host` is kept outside `WindowInner`'s
 /// `RefCell` so modal `TrackPopupMenuEx` re-entrancy (`WM_INITMENUPOPUP`, `WM_DRAWITEM`, etc.)
 /// never conflicts with an active handler borrow.
@@ -215,12 +285,12 @@ impl ExplorerWindowHost {
         let (is_dark, accent_argb) = query_system_theme();
         let theme = ThemeTokens::from_system(is_dark, accent_argb);
 
-        let initial_dpi = 96u32;
-        let width_px = config.width_dip.max(MIN_WINDOW_WIDTH_DIP).round() as i32;
-        let height_px = config.height_dip.max(MIN_WINDOW_HEIGHT_DIP).round() as i32;
+        let initial_dpi = unsafe { GetDpiForSystem() }.max(96);
+        let (width_px, height_px) =
+            compute_initial_window_size_px(config.width_dip, config.height_dip, initial_dpi);
         let layout = LayoutMetrics::compute(
-            config.width_dip,
-            config.height_dip,
+            config.width_dip.max(MIN_WINDOW_WIDTH_DIP),
+            config.height_dip.max(MIN_WINDOW_HEIGHT_DIP),
             config.nav_width_dip,
             config.details_width_dip,
             config.show_details_pane,
@@ -250,11 +320,10 @@ impl ExplorerWindowHost {
         }));
         let menu_host = Rc::new(RefCell::new(None));
 
-        let thunk = Box::new(WindowThunk {
+        let (mut thunk_guard, thunk_ptr) = ThunkGuard::new(WindowThunk {
             inner: Rc::clone(&inner),
             menu_host: Rc::clone(&menu_host),
         });
-        let thunk_ptr = Box::into_raw(thunk);
 
         let title_wide = to_wide_null(OsStr::new(&config.title));
         let hwnd = unsafe {
@@ -273,14 +342,29 @@ impl ExplorerWindowHost {
                 Some(thunk_ptr.cast()),
             )
         }
-        .map_err(|e| {
-            // If CreateWindowExW failed before WM_NCCREATE took ownership, reclaim thunk.
-            unsafe { drop(Box::from_raw(thunk_ptr)) };
-            format!("CreateWindowExW failed: {e}")
-        })?;
+        .map_err(|e| format!("CreateWindowExW failed: {e}"))?;
+        thunk_guard.disarm();
 
-        // Recompute actual DPI & layout after HWND creation (handles secondary high-DPI monitors).
+        // Recompute actual DPI & resize if the target monitor DPI differs from GetDpiForSystem.
         let actual_dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+        if actual_dpi != initial_dpi {
+            let (target_w_px, target_h_px) =
+                compute_initial_window_size_px(config.width_dip, config.height_dip, actual_dpi);
+            {
+                inner.borrow_mut().dpi = actual_dpi;
+            }
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    target_w_px,
+                    target_h_px,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
         {
             let mut state = inner.borrow_mut();
             state.hwnd = hwnd;
@@ -639,20 +723,25 @@ unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_NCCREATE {
-        let cs = unsafe { &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW) };
-        if !cs.lpCreateParams.is_null() {
-            unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        let res = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        if res.0 != 0 {
+            let cs = unsafe {
+                &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW)
+            };
+            if !cs.lpCreateParams.is_null() {
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+                }
             }
         }
-        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        return res;
     }
 
-    let user_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowThunk;
+    let user_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut ThunkBox<WindowThunk>;
     if user_ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
-    let thunk = unsafe { &*user_ptr };
+    let thunk = unsafe { &(*user_ptr).payload };
 
     // Forward shell context-menu messages without touching WindowInner's RefCell.
     if let Some(menu_host) = thunk.menu_host.borrow().as_ref() {
@@ -666,7 +755,7 @@ unsafe extern "system" fn wnd_proc(
     if msg == WM_NCDESTROY {
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            drop(Box::from_raw(user_ptr));
+            let _ = reclaim_thunk_box(user_ptr);
         }
     }
 
@@ -1161,14 +1250,65 @@ fn dispatch_window_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
     use windows::Win32::Graphics::Gdi::UpdateWindow;
-    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
     use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
     #[test]
+    fn test_compute_initial_window_size_px_scales_with_dpi_and_clamps_minimum() {
+        assert_eq!(compute_initial_window_size_px(1280.0, 800.0, 96), (1280, 800));
+        assert_eq!(compute_initial_window_size_px(1280.0, 800.0, 144), (1920, 1200));
+        assert_eq!(compute_initial_window_size_px(1280.0, 800.0, 192), (2560, 1600));
+        // Below minimum DIP dimensions must clamp to MIN_WINDOW_* before scaling.
+        assert_eq!(compute_initial_window_size_px(200.0, 150.0, 144), (600, 450));
+        // Invalid/zero DPI clamps to 96 DPI.
+        assert_eq!(compute_initial_window_size_px(400.0, 300.0, 0), (400, 300));
+    }
+
+    #[test]
+    fn test_thunk_guard_prevents_double_free_on_ncdestroy_before_create_error() {
+        struct DropCounter(Arc<AtomicUsize>);
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        // Case 1: CreateWindowExW fails before WM_NCCREATE -> guard frees exactly once.
+        let drops_a = Arc::new(AtomicUsize::new(0));
+        {
+            let (guard, _ptr) = ThunkGuard::new(DropCounter(Arc::clone(&drops_a)));
+            drop(guard);
+        }
+        assert_eq!(drops_a.load(Ordering::SeqCst), 1);
+
+        // Case 2: WM_NCDESTROY runs before CreateWindowExW returns Err -> freed once, guard does not double-free.
+        let drops_b = Arc::new(AtomicUsize::new(0));
+        {
+            let (guard, ptr) = ThunkGuard::new(DropCounter(Arc::clone(&drops_b)));
+            assert!(unsafe { reclaim_thunk_box(ptr) });
+            assert_eq!(drops_b.load(Ordering::SeqCst), 1);
+            // Null pointer is a safe no-op, and dropping guard must not dereference or double-free ptr.
+            assert!(!unsafe { reclaim_thunk_box(std::ptr::null_mut::<ThunkBox<DropCounter>>()) });
+            drop(guard);
+        }
+        assert_eq!(drops_b.load(Ordering::SeqCst), 1);
+
+        // Case 3: CreateWindowExW succeeds -> guard disarms, WM_NCDESTROY frees once later.
+        let drops_c = Arc::new(AtomicUsize::new(0));
+        let ptr_c = {
+            let (mut guard, ptr) = ThunkGuard::new(DropCounter(Arc::clone(&drops_c)));
+            guard.disarm();
+            ptr
+        };
+        assert_eq!(drops_c.load(Ordering::SeqCst), 0);
+        assert!(unsafe { reclaim_thunk_box(ptr_c) });
+        assert_eq!(drops_c.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn test_window_host_dwm_mica_and_d2d_paint_smoke() {
-        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        let should_uninit = hr.is_ok();
+        let _com = crate::shell::StaComGuard::init().expect("STA COM init should succeed");
 
         let graphics = Rc::new(SharedGraphics::new().expect("SharedGraphics::new should succeed"));
         let config = WindowConfig {
@@ -1185,15 +1325,23 @@ mod tests {
         assert_eq!(host.layout().tab_strip.height, 40.0);
         assert_eq!(host.layout().status_bar.height, 26.0);
         assert!(host.dpi() >= 96);
+        assert!(
+            (host.layout().width_dip - 640.0).abs() <= 2.0,
+            "expected ~640.0 DIP width at {} DPI, got {}",
+            host.dpi(),
+            host.layout().width_dip
+        );
+        assert!(
+            (host.layout().height_dip - 480.0).abs() <= 2.0,
+            "expected ~480.0 DIP height at {} DPI, got {}",
+            host.dpi(),
+            host.layout().height_dip
+        );
 
         host.invalidate();
         unsafe {
             let _ = UpdateWindow(host.hwnd());
             let _ = DestroyWindow(host.hwnd());
-        }
-
-        if should_uninit {
-            unsafe { CoUninitialize() };
         }
     }
 }
