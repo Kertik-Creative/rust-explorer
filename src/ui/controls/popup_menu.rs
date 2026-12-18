@@ -53,6 +53,8 @@ pub enum PopupMenuAction {
     ToggleShowHidden,
     ToggleShowExtensions,
     ToggleDetailsPane,
+    CheckForUpdates,
+    ToggleCheckUpdatesOnStartup,
     NavigateHistory(Location),
     NavigateSibling(Location),
     SelectAll,
@@ -378,7 +380,11 @@ impl FluentPopupMenu {
     }
 
     /// Builds items for the `...` (`More`) command-bar dropdown.
-    pub fn build_more_menu(show_hidden: bool, show_extensions: bool) -> Vec<PopupMenuItem> {
+    pub fn build_more_menu(
+        show_hidden: bool,
+        show_extensions: bool,
+        check_updates_on_startup: bool,
+    ) -> Vec<PopupMenuItem> {
         vec![
             PopupMenuItem {
                 id: 30,
@@ -419,6 +425,26 @@ impl FluentPopupMenu {
                 enabled: true,
                 separator_before: false,
                 action: PopupMenuAction::ToggleShowExtensions,
+            },
+            PopupMenuItem {
+                id: 34,
+                label: "Check for updates...".to_string(),
+                glyph: Some("\u{E777}"),
+                shortcut: None,
+                checked: false,
+                enabled: true,
+                separator_before: true,
+                action: PopupMenuAction::CheckForUpdates,
+            },
+            PopupMenuItem {
+                id: 35,
+                label: "Auto-check for updates".to_string(),
+                glyph: None,
+                shortcut: None,
+                checked: check_updates_on_startup,
+                enabled: true,
+                separator_before: false,
+                action: PopupMenuAction::ToggleCheckUpdatesOnStartup,
             },
         ]
     }
@@ -1176,6 +1202,16 @@ mod tests {
             bottom: 600,
         };
         assert_eq!(clamp_popup_origin_px(750, 550, 200, 150, work), (600, 400));
+
+        let more_items = FluentPopupMenu::build_more_menu(false, true, true);
+        assert!(more_items.iter().any(|i| i.action == PopupMenuAction::CheckForUpdates));
+        assert!(more_items
+            .iter()
+            .any(|i| i.checked && i.action == PopupMenuAction::ToggleCheckUpdatesOnStartup));
+        let more_items_off = FluentPopupMenu::build_more_menu(false, true, false);
+        assert!(more_items_off
+            .iter()
+            .any(|i| !i.checked && i.action == PopupMenuAction::ToggleCheckUpdatesOnStartup));
     }
 
     #[test]

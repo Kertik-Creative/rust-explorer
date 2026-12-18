@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use windows::core::{Interface, PCWSTR, PWSTR};
-use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER,
 };
@@ -15,6 +15,7 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
     KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
+use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
 use windows::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_Programs, IShellLinkW, SHChangeNotify,
     SHGetKnownFolderPath, ShellLink, KF_FLAG_DEFAULT, SHCNE_ASSOCCHANGED, SHCNF_IDLIST,
@@ -43,6 +44,7 @@ struct SetupOptions {
     silent: bool,
     no_desktop: bool,
     launch: bool,
+    wait_pid: Option<u32>,
 }
 
 impl SetupOptions {
@@ -56,17 +58,35 @@ impl SetupOptions {
             silent: false,
             no_desktop: false,
             launch: false,
+            wait_pid: None,
         };
-        for arg in args.into_iter().skip(1) {
+        let mut it = args.into_iter().skip(1);
+        while let Some(arg) = it.next() {
             match arg.as_ref().to_ascii_lowercase().as_str() {
                 "--uninstall" | "/uninstall" => opts.uninstall = true,
                 "--silent" | "/s" | "-s" => opts.silent = true,
                 "--no-desktop" => opts.no_desktop = true,
                 "--launch" => opts.launch = true,
+                "--wait-pid" => {
+                    if let Some(pid_arg) = it.next() {
+                        opts.wait_pid = pid_arg.as_ref().trim().parse::<u32>().ok();
+                    }
+                }
                 _ => {}
             }
         }
         opts
+    }
+}
+
+fn wait_for_process_exit(pid: u32, timeout_ms: u32) {
+    if let Ok(handle) = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+        if !handle.is_invalid() {
+            unsafe {
+                let _ = WaitForSingleObject(handle, timeout_ms);
+                let _ = CloseHandle(handle);
+            }
+        }
     }
 }
 
@@ -308,7 +328,23 @@ fn install_app(paths: &InstallPaths, opts: &SetupOptions) -> Result<(), String> 
     std::fs::create_dir_all(&paths.install_dir)
         .map_err(|e| format!("Failed to create {}: {e}", paths.install_dir.display()))?;
 
-    std::fs::write(&paths.exe_path, PAYLOAD_EXE).map_err(|e| {
+    let mut write_res = Ok(());
+    for attempt in 0..12 {
+        match std::fs::write(&paths.exe_path, PAYLOAD_EXE) {
+            Ok(()) => {
+                write_res = Ok(());
+                break;
+            }
+            Err(e) if attempt < 11 => {
+                write_res = Err(e);
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+            Err(e) => {
+                write_res = Err(e);
+            }
+        }
+    }
+    write_res.map_err(|e| {
         format!(
             "Failed to write {} (close any running Rust Explorer windows first): {e}",
             paths.exe_path.display()
@@ -373,6 +409,9 @@ fn uninstall_app(paths: &InstallPaths) -> Result<(), String> {
 
 fn main() {
     let opts = SetupOptions::from_args(std::env::args());
+    if let Some(pid) = opts.wait_pid {
+        wait_for_process_exit(pid, 15_000);
+    }
     let paths = match InstallPaths::resolve() {
         Ok(p) => p,
         Err(err) => {
@@ -445,11 +484,19 @@ mod tests {
 
     #[test]
     fn test_setup_options_and_install_paths() {
-        let opts = SetupOptions::from_args(["setup.exe", "--uninstall", "--silent", "--no-desktop"]);
+        let opts = SetupOptions::from_args([
+            "setup.exe",
+            "--uninstall",
+            "--silent",
+            "--no-desktop",
+            "--wait-pid",
+            "4321",
+        ]);
         assert!(opts.uninstall);
         assert!(opts.silent);
         assert!(opts.no_desktop);
         assert!(!opts.launch);
+        assert_eq!(opts.wait_pid, Some(4321));
 
         let paths = InstallPaths::from_roots(
             Path::new(r"C:\Users\Test\AppData\Local"),

@@ -46,6 +46,10 @@ use rust_explorer::core::snapshot::{
     DirSnapshot, EntryFlags, Location, SortColumn, SortOrder, ViewMode,
 };
 use rust_explorer::core::sort::{build_view_indices, find_typeahead_index};
+use rust_explorer::core::updater::{
+    check_latest_release, download_installer, spawn_installer_for_restart, ReleaseInfo,
+    UpdateCheckResult, GITHUB_RELEASES_PAGE,
+};
 use rust_explorer::core::watcher::DirWatcher;
 use rust_explorer::shell::clipboard::{
     clear_clipboard, copy_paths_to_clipboard, copy_text_to_clipboard, has_clipboard_paths,
@@ -70,7 +74,9 @@ use rust_explorer::ui::controls::home_view::{HomeViewHit, HomeViewState};
 use rust_explorer::ui::controls::inline_edit::{
     InlineEditEvent, InlineEditMode, InlineEditOverlay, WM_INLINE_EDIT_EVENT,
 };
-use rust_explorer::ui::controls::lan_dialog::prompt_text_dialog;
+use rust_explorer::ui::controls::lan_dialog::{
+    confirm_yes_no, prompt_text_dialog, show_info_dialog,
+};
 use rust_explorer::ui::controls::nav_bar::{NavBarState, NavHit};
 use rust_explorer::ui::controls::nav_pane::{NavNodeTarget, NavPaneAction, NavPaneHit, NavPaneState};
 use rust_explorer::ui::controls::popup_menu::{FluentPopupMenu, PopupMenuAction};
@@ -467,6 +473,18 @@ struct LanOpCompletion {
     error: Option<String>,
 }
 
+struct UpdateCheckCompletion {
+    hwnd_raw: usize,
+    manual: bool,
+    result: Result<UpdateCheckResult, String>,
+}
+
+struct UpdateDownloadCompletion {
+    hwnd_raw: usize,
+    tag_name: String,
+    result: Result<PathBuf, String>,
+}
+
 #[derive(Default)]
 struct AsyncMailbox {
     scans: VecDeque<ScanCompletion>,
@@ -481,6 +499,8 @@ struct AsyncMailbox {
     lan_listings: VecDeque<LanListCompletion>,
     lan_ops: VecDeque<LanOpCompletion>,
     lan_manual_connects: VecDeque<(u64, Result<DiscoveredPeer, LanError>)>,
+    update_checks: VecDeque<UpdateCheckCompletion>,
+    update_downloads: VecDeque<UpdateDownloadCompletion>,
 }
 
 enum PopupKind {
@@ -559,6 +579,21 @@ enum ControllerCmd {
     NewWindow(Location),
     RefreshDrives,
     SaveConfig,
+    CheckForUpdates {
+        hwnd: HWND,
+        manual: bool,
+    },
+    PromptInstallUpdate {
+        hwnd: HWND,
+        current: String,
+        release: ReleaseInfo,
+    },
+    ShowUpdateMessage {
+        hwnd: HWND,
+        title: String,
+        message: String,
+        is_error: bool,
+    },
 }
 
 enum FileOpCmd {
@@ -694,6 +729,8 @@ struct SharedAppContext {
     lan_service: Arc<LanShareService>,
     lan_peers_dirty: Arc<AtomicBool>,
     lan_pins: HashMap<(String, String), String>,
+    update_check_in_flight: Arc<AtomicBool>,
+    update_download_in_flight: Arc<AtomicBool>,
 }
 
 impl SharedAppContext {
@@ -2276,11 +2313,15 @@ impl WindowModel {
             CommandId::More => {
                 if let Some(rect) = self.command_bar.button_rect(CommandId::More) {
                     let pt = client_dip_to_screen_pt(self.hwnd, rect.x, rect.bottom() + 2.0, self.dpi);
-                    let (sh, se) = {
+                    let (sh, se, cu) = {
                         let s = self.shared.borrow();
-                        (s.config.show_hidden, s.config.show_extensions)
+                        (
+                            s.config.show_hidden,
+                            s.config.show_extensions,
+                            s.config.check_updates_on_startup,
+                        )
                     };
-                    let items = FluentPopupMenu::build_more_menu(sh, se);
+                    let items = FluentPopupMenu::build_more_menu(sh, se, cu);
                     self.shared.borrow().push_cmd(
                         ControllerCmd::OpenPopup {
                             hwnd: self.hwnd,
@@ -4118,6 +4159,8 @@ impl AppController {
             lan_service,
             lan_peers_dirty,
             lan_pins: HashMap::new(),
+            update_check_in_flight: Arc::new(AtomicBool::new(false)),
+            update_download_in_flight: Arc::new(AtomicBool::new(false)),
         }));
 
         let controller = Self {
@@ -4292,6 +4335,119 @@ impl AppController {
                     }
                 }
             });
+    }
+
+    fn spawn_update_check(&self, hwnd: HWND, manual: bool) {
+        let (in_flight, mailbox, alive) = {
+            let s = self.shared.borrow();
+            let alive = self
+                .windows
+                .get(&hwnd_key(hwnd))
+                .map(|w| Arc::clone(&w.model.borrow().alive))
+                .unwrap_or_else(|| Arc::new(AtomicBool::new(true)));
+            (
+                Arc::clone(&s.update_check_in_flight),
+                Arc::clone(&s.mailbox),
+                alive,
+            )
+        };
+        if in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            if manual {
+                self.shared.borrow().push_cmd(
+                    ControllerCmd::ShowUpdateMessage {
+                        hwnd,
+                        title: "Check for updates".to_string(),
+                        message: "An update check is already in progress.".to_string(),
+                        is_error: false,
+                    },
+                    Some(hwnd),
+                );
+            }
+            return;
+        }
+        let hwnd_raw = hwnd_key(hwnd);
+        let in_flight_thread = Arc::clone(&in_flight);
+        let spawned = std::thread::Builder::new()
+            .name("update-check".to_string())
+            .spawn(move || {
+                let result = check_latest_release();
+                if let Ok(mut mb) = mailbox.lock() {
+                    mb.update_checks.push_back(UpdateCheckCompletion {
+                        hwnd_raw,
+                        manual,
+                        result,
+                    });
+                }
+                in_flight_thread.store(false, Ordering::Release);
+                SharedAppContext::wake_window_if_alive(
+                    hwnd_raw,
+                    &alive,
+                    WM_APP_DRAIN_CMDS,
+                    WPARAM(0),
+                );
+            });
+        if spawned.is_err() {
+            in_flight.store(false, Ordering::Release);
+        }
+    }
+
+    fn spawn_update_download(&self, hwnd: HWND, release: ReleaseInfo) {
+        let (in_flight, mailbox, alive) = {
+            let s = self.shared.borrow();
+            let alive = self
+                .windows
+                .get(&hwnd_key(hwnd))
+                .map(|w| Arc::clone(&w.model.borrow().alive))
+                .unwrap_or_else(|| Arc::new(AtomicBool::new(true)));
+            (
+                Arc::clone(&s.update_download_in_flight),
+                Arc::clone(&s.mailbox),
+                alive,
+            )
+        };
+        if in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            self.shared.borrow().push_cmd(
+                ControllerCmd::ShowUpdateMessage {
+                    hwnd,
+                    title: "Update in progress".to_string(),
+                    message: "An update download is already in progress.".to_string(),
+                    is_error: false,
+                },
+                Some(hwnd),
+            );
+            return;
+        }
+        let hwnd_raw = hwnd_key(hwnd);
+        let tag_name = release.tag_name.clone();
+        let in_flight_thread = Arc::clone(&in_flight);
+        let spawned = std::thread::Builder::new()
+            .name("update-download".to_string())
+            .spawn(move || {
+                let result = download_installer(&release);
+                if let Ok(mut mb) = mailbox.lock() {
+                    mb.update_downloads.push_back(UpdateDownloadCompletion {
+                        hwnd_raw,
+                        tag_name,
+                        result,
+                    });
+                }
+                in_flight_thread.store(false, Ordering::Release);
+                SharedAppContext::wake_window_if_alive(
+                    hwnd_raw,
+                    &alive,
+                    WM_APP_DRAIN_CMDS,
+                    WPARAM(0),
+                );
+            });
+        if spawned.is_err() {
+            in_flight.store(false, Ordering::Release);
+        }
     }
 
     fn find_window_tab_strip_at(&self, screen_pt: POINT, exclude: HWND) -> Option<HWND> {
@@ -4568,6 +4724,8 @@ impl AppController {
             lan_listings,
             lan_ops,
             lan_manual_connects,
+            update_checks,
+            update_downloads,
             peers_dirty,
         ) = {
             let s = self.shared.borrow();
@@ -4592,6 +4750,8 @@ impl AppController {
                 mb.lan_listings.drain(..).collect::<Vec<_>>(),
                 mb.lan_ops.drain(..).collect::<Vec<_>>(),
                 mb.lan_manual_connects.drain(..).collect::<Vec<_>>(),
+                mb.update_checks.drain(..).collect::<Vec<_>>(),
+                mb.update_downloads.drain(..).collect::<Vec<_>>(),
                 dirty,
             )
         };
@@ -5042,6 +5202,111 @@ impl AppController {
             }
         }
 
+        for comp in update_checks {
+            let target_hwnd = HWND(comp.hwnd_raw as *mut std::ffi::c_void);
+            let wake_hwnd = if unsafe { IsWindow(Some(target_hwnd)).as_bool() } {
+                target_hwnd
+            } else {
+                let raw = self.shared.borrow().active_hwnd.load(Ordering::Acquire);
+                HWND(raw as *mut std::ffi::c_void)
+            };
+            match comp.result {
+                Ok(UpdateCheckResult::Available { current, release }) => {
+                    self.shared.borrow().push_cmd(
+                        ControllerCmd::PromptInstallUpdate {
+                            hwnd: wake_hwnd,
+                            current,
+                            release,
+                        },
+                        Some(wake_hwnd),
+                    );
+                }
+                Ok(UpdateCheckResult::UpToDate {
+                    current,
+                    latest_tag,
+                }) => {
+                    if comp.manual {
+                        self.shared.borrow().push_cmd(
+                            ControllerCmd::ShowUpdateMessage {
+                                hwnd: wake_hwnd,
+                                title: "Check for updates".to_string(),
+                                message: format!(
+                                    "You're up to date!\n\nInstalled version: v{current}\nLatest release: {latest_tag}"
+                                ),
+                                is_error: false,
+                            },
+                            Some(wake_hwnd),
+                        );
+                    }
+                }
+                Err(err) => {
+                    if comp.manual {
+                        self.shared.borrow().push_cmd(
+                            ControllerCmd::ShowUpdateMessage {
+                                hwnd: wake_hwnd,
+                                title: "Check for updates".to_string(),
+                                message: format!(
+                                    "Could not check for updates:\n{err}\n\nReleases page:\n{GITHUB_RELEASES_PAGE}"
+                                ),
+                                is_error: true,
+                            },
+                            Some(wake_hwnd),
+                        );
+                    }
+                }
+            }
+        }
+
+        for comp in update_downloads {
+            let target_hwnd = HWND(comp.hwnd_raw as *mut std::ffi::c_void);
+            let wake_hwnd = if unsafe { IsWindow(Some(target_hwnd)).as_bool() } {
+                target_hwnd
+            } else {
+                let raw = self.shared.borrow().active_hwnd.load(Ordering::Acquire);
+                HWND(raw as *mut std::ffi::c_void)
+            };
+            match comp.result {
+                Ok(setup_path) => match spawn_installer_for_restart(&setup_path) {
+                    Ok(()) => {
+                        let hwnds: Vec<HWND> =
+                            self.windows.values().map(|w| w.host.hwnd()).collect();
+                        for h in hwnds {
+                            self.remove_and_destroy_window(h);
+                        }
+                        return;
+                    }
+                    Err(err) => {
+                        self.shared.borrow().push_cmd(
+                            ControllerCmd::ShowUpdateMessage {
+                                hwnd: wake_hwnd,
+                                title: "Update failed".to_string(),
+                                message: format!(
+                                    "Downloaded {} but failed to launch the installer:\n{err}\n\nReleases page:\n{GITHUB_RELEASES_PAGE}",
+                                    comp.tag_name
+                                ),
+                                is_error: true,
+                            },
+                            Some(wake_hwnd),
+                        );
+                    }
+                },
+                Err(err) => {
+                    self.shared.borrow().push_cmd(
+                        ControllerCmd::ShowUpdateMessage {
+                            hwnd: wake_hwnd,
+                            title: "Update download failed".to_string(),
+                            message: format!(
+                                "Failed to download {}:\n{err}\n\nReleases page:\n{GITHUB_RELEASES_PAGE}",
+                                comp.tag_name
+                            ),
+                            is_error: true,
+                        },
+                        Some(wake_hwnd),
+                    );
+                }
+            }
+        }
+
         for (tab_id, res) in lan_manual_connects {
             match res {
                 Ok(_peer) => {
@@ -5247,6 +5512,22 @@ impl AppController {
                                 s.config.show_extensions = !s.config.show_extensions;
                             }
                             m.sync_ui_from_active_tab();
+                            m.shared
+                                .borrow()
+                                .push_cmd(ControllerCmd::SaveConfig, Some(hwnd));
+                        }
+                        PopupMenuAction::CheckForUpdates => {
+                            m.shared.borrow().push_cmd(
+                                ControllerCmd::CheckForUpdates { hwnd, manual: true },
+                                Some(hwnd),
+                            );
+                        }
+                        PopupMenuAction::ToggleCheckUpdatesOnStartup => {
+                            {
+                                let mut s = m.shared.borrow_mut();
+                                s.config.check_updates_on_startup =
+                                    !s.config.check_updates_on_startup;
+                            }
                             m.shared
                                 .borrow()
                                 .push_cmd(ControllerCmd::SaveConfig, Some(hwnd));
@@ -5629,6 +5910,56 @@ impl AppController {
                         }
                     }
                 }
+            }
+            ControllerCmd::CheckForUpdates { hwnd, manual } => {
+                self.spawn_update_check(hwnd, manual);
+            }
+            ControllerCmd::PromptInstallUpdate {
+                hwnd,
+                current,
+                release,
+            } => {
+                if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                    return;
+                }
+                let notes_preview = release
+                    .body
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .take(6)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let mut message = format!(
+                    "A new version of Rust Explorer is available!\n\nCurrent version: v{current}\nLatest version: {}",
+                    release.tag_name
+                );
+                if !notes_preview.is_empty() {
+                    message.push_str("\n\nRelease notes:\n");
+                    message.push_str(&notes_preview);
+                }
+                if release.setup_download_url.is_some() {
+                    message.push_str("\n\nDownload, install, and restart now?");
+                    if confirm_yes_no(hwnd, "Update available", &message) {
+                        self.spawn_update_download(hwnd, release);
+                    }
+                } else {
+                    message.push_str(&format!(
+                        "\n\nNo installer asset was found on this release.\nOpen releases page:\n{}",
+                        release.html_url
+                    ));
+                    show_info_dialog(hwnd, "Update available", &message, false);
+                }
+            }
+            ControllerCmd::ShowUpdateMessage {
+                hwnd,
+                title,
+                message,
+                is_error,
+            } => {
+                if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                    return;
+                }
+                show_info_dialog(hwnd, &title, &message, is_error);
             }
             ControllerCmd::RefreshDrives => self.spawn_drives_refresh(),
             ControllerCmd::SaveConfig => self.shared.borrow().save_config(),
@@ -6141,8 +6472,13 @@ fn main() {
         None => Location::Home,
     };
 
-    if controller.open_window(initial_location, true, None).is_err() {
-        return;
+    let first_hwnd = match controller.open_window(initial_location, true, None) {
+        Ok(h) => h,
+        Err(_) => return,
+    };
+
+    if controller.shared.borrow().config.check_updates_on_startup {
+        controller.spawn_update_check(first_hwnd, false);
     }
 
     let _ipc = controller.start_ipc();

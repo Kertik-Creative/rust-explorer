@@ -9,6 +9,7 @@ A fast, pure-Rust File Explorer alternative for Windows 11 built directly on Win
 - **Fast Directory Engine:** Packed UTF-8 `DirSnapshot` arena, Windows `CompareStringEx` natural sorting, virtualized viewport (`Details`, `List`, `Tiles`, and `Small`/`Medium`/`Large`/`Extra Large Icons`), background directory scanning, `ReadDirectoryChangesW` live watching, and cancellable recursive search.
 - **Full Windows Shell Integration:** `IFileOperation` copy/move/delete/recycle/rename/new folder, OLE clipboard (`CF_HDROP` + cut/copy), OLE drag-and-drop, native Shell context menus, Recycle Bin view/restore/delete/empty, `KnownFolders` navigation pane, and Windows Properties (`Alt+Enter`).
 - **Local Network Folder Sharing:** Share any local folder between two `rust-explorer` instances on your LAN via the **Share** command-bar button with per-share **Read-only** / **Read-Write** permissions, optional **6-digit PIN** protection, automatic UDP multicast discovery (`239.255.77.88:45777`) under **Network**, or direct IP connection (`lan://<ip>:45778/<share_id>`).
+- **Check for Updates:** Check GitHub Releases directly from the `...` (**More**) menu (`Check for updates...`) or automatically on startup (configurable via `Auto-check for updates`), using native Windows WinHTTP over HTTPS for one-click download, install, and restart.
 - **Single-Instance IPC:** Ensures concurrent launches forward paths to the active window over a user-scoped named pipe.
 
 ## Installation
@@ -16,7 +17,7 @@ A fast, pure-Rust File Explorer alternative for Windows 11 built directly on Win
 Download from [Releases](https://github.com/Kertik-Creative/rust-explorer/releases):
 
 - **Installer (`rust-explorer-setup.exe`):** Installs per-user to `%LOCALAPPDATA%\Programs\Rust Explorer`, adds Start Menu and Desktop shortcuts, registers **Rust Explorer** in Windows Installed Apps (`Add or Remove Programs`) and `App Paths` (`Win+R` -> `rust-explorer`), and includes an uninstaller.
-  - Optional flags: `--silent`, `--no-desktop`, `--launch`, `--uninstall`
+  - Optional flags: `--silent`, `--no-desktop`, `--launch`, `--uninstall`, `--wait-pid <pid>`
 - **Portable (`rust-explorer.exe`):** Standalone executable.
 
 ## Keyboard Shortcuts

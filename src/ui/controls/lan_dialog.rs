@@ -19,12 +19,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_ESC
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, LoadCursorW,
-    PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
-    ShowWindow, TranslateMessage, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW,
-    ES_AUTOHSCROLL, ES_PASSWORD, GWLP_USERDATA, HMENU, IDC_ARROW, MSG, SW_SHOW, WM_CLOSE,
-    WM_COMMAND, WM_CREATE, WM_KEYDOWN, WM_NCCREATE, WM_NCDESTROY, WM_SETFONT, WNDCLASSEXW,
-    WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE,
+    MessageBoxW, PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, ShowWindow, TranslateMessage, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_HREDRAW,
+    CS_VREDRAW, ES_AUTOHSCROLL, ES_PASSWORD, GWLP_USERDATA, HMENU, IDC_ARROW, IDYES, MB_ICONERROR,
+    MB_ICONINFORMATION, MB_OK, MB_YESNO, MSG, SW_SHOW, WM_CLOSE, WM_COMMAND, WM_CREATE,
+    WM_KEYDOWN, WM_NCCREATE, WM_NCDESTROY, WM_SETFONT, WNDCLASSEXW, WS_BORDER, WS_CAPTION,
+    WS_CHILD, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows_core::BOOL;
 
@@ -421,5 +421,49 @@ pub fn prompt_text_dialog(
         st.result_text.clone()
     } else {
         None
+    }
+}
+
+/// Shows a modal Yes/No confirmation dialog anchored to `parent`.
+pub fn confirm_yes_no(parent: HWND, title: &str, message: &str) -> bool {
+    let title_w = to_wide_null(OsStr::new(title));
+    let message_w = to_wide_null(OsStr::new(message));
+    let owner = if parent.is_invalid() {
+        None
+    } else {
+        Some(parent)
+    };
+    let result = unsafe {
+        MessageBoxW(
+            owner,
+            PCWSTR(message_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            MB_YESNO | MB_ICONINFORMATION,
+        )
+    };
+    result == IDYES
+}
+
+/// Shows a modal OK informational or error dialog anchored to `parent`.
+pub fn show_info_dialog(parent: HWND, title: &str, message: &str, is_error: bool) {
+    let title_w = to_wide_null(OsStr::new(title));
+    let message_w = to_wide_null(OsStr::new(message));
+    let owner = if parent.is_invalid() {
+        None
+    } else {
+        Some(parent)
+    };
+    let flags = MB_OK | if is_error {
+        MB_ICONERROR
+    } else {
+        MB_ICONINFORMATION
+    };
+    unsafe {
+        let _ = MessageBoxW(
+            owner,
+            PCWSTR(message_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            flags,
+        );
     }
 }

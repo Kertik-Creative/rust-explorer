@@ -26,6 +26,10 @@ pub struct SharedFolderConfig {
     pub pin: Option<String>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Application-local configuration persisted under `%APPDATA%\rust-explorer\config.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -38,6 +42,8 @@ pub struct AppConfig {
     pub pinned_folders: Vec<PathBuf>,
     pub folder_prefs: HashMap<String, FolderViewPrefs>,
     pub shared_folders: Vec<SharedFolderConfig>,
+    #[serde(default = "default_true")]
+    pub check_updates_on_startup: bool,
 }
 
 impl Default for AppConfig {
@@ -51,6 +57,7 @@ impl Default for AppConfig {
             pinned_folders: Vec::new(),
             folder_prefs: HashMap::new(),
             shared_folders: Vec::new(),
+            check_updates_on_startup: true,
         }
     }
 }
@@ -165,6 +172,7 @@ mod tests {
                 writable: true,
                 pin: Some("123456".to_string()),
             }],
+            check_updates_on_startup: true,
         };
 
         cfg.save_to_path(&cfg_path).expect("save config");
