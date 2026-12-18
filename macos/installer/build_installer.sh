@@ -3,7 +3,6 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-TOOLS_ROOT="$(cd "${PROJECT_DIR}/.." && pwd)"
 BUILD_DIR="${PROJECT_DIR}/build"
 APP_BUNDLE="${BUILD_DIR}/Mac Explorer.app"
 INSTALLERS_DIR="${BUILD_DIR}/installers"
@@ -40,16 +39,20 @@ pkgbuild \
     --root "${STAGE_ROOT}" \
     --component-plist "${COMPONENT_PLIST}" \
     --identifier "com.macostools.MacExplorer.pkg" \
-    --version "1.0.0" \
+    --version "0.1.0" \
     --install-location "/Applications" \
     "${COMPONENT_PKG}"
 
 cp -f "${SCRIPT_DIR}/welcome.html" "${RESOURCES_DIR}/welcome.html"
 cp -f "${SCRIPT_DIR}/readme.html" "${RESOURCES_DIR}/readme.html"
 
+ARCH="$(uname -m)"
+DIST_XML="${WORK_DIR}/distribution.xml"
+sed "s/hostArchitectures=\"[^\"]*\"/hostArchitectures=\"${ARCH}\"/" "${SCRIPT_DIR}/distribution.xml" > "${DIST_XML}"
+
 rm -f "${PKG_OUTPUT}"
 productbuild \
-    --distribution "${SCRIPT_DIR}/distribution.xml" \
+    --distribution "${DIST_XML}" \
     --resources "${RESOURCES_DIR}" \
     --package-path "${WORK_DIR}" \
     "${PKG_OUTPUT}"
@@ -67,7 +70,6 @@ COPYFILE_DISABLE=1 tar -C "${BUILD_DIR}" -czf "${TAR_PATH}" "Mac Explorer.app"
     echo '"""'
 } > "${PAYLOAD_SWIFT}"
 
-ARCH="$(uname -m)"
 swiftc \
     -O \
     -parse-as-library \

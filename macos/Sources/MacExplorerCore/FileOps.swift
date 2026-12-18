@@ -38,7 +38,32 @@ public enum FileOps {
         return target
     }
 
+    private static func isSameOrDescendant(_ candidate: URL, of directory: URL) -> Bool {
+        let dirPath = directory.resolvingSymlinksInPath().standardizedFileURL.path
+        let candPath = candidate.resolvingSymlinksInPath().standardizedFileURL.path
+        if candPath == dirPath { return true }
+        let prefix = dirPath == "/" ? "/" : dirPath + "/"
+        return candPath.hasPrefix(prefix)
+    }
+
+    private static func validateNotSelfOrDescendant(_ sources: [URL], destDir: URL, operation: String) throws {
+        for src in sources {
+            let vals = try? src.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            let isDir = (vals?.isDirectory ?? false) && !(vals?.isSymbolicLink ?? false)
+            if isDir && isSameOrDescendant(destDir, of: src) {
+                throw NSError(
+                    domain: "MacExplorer.FileOps",
+                    code: 1,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: "Cannot \(operation) folder '\(src.lastPathComponent)' into itself or one of its subfolders."
+                    ]
+                )
+            }
+        }
+    }
+
     public static func copyItems(_ sources: [URL], to destDir: URL) throws -> [URL] {
+        try validateNotSelfOrDescendant(sources, destDir: destDir, operation: "copy")
         let fm = FileManager.default
         var created: [URL] = []
         for src in sources {
@@ -54,6 +79,7 @@ public enum FileOps {
     }
 
     public static func moveItems(_ sources: [URL], to destDir: URL) throws -> [URL] {
+        try validateNotSelfOrDescendant(sources, destDir: destDir, operation: "move")
         let fm = FileManager.default
         var moved: [URL] = []
         for src in sources {
@@ -73,7 +99,15 @@ public enum FileOps {
     }
 
     public static func renameItem(at url: URL, to newName: String) throws -> URL {
-        let dest = url.deletingLastPathComponent().appendingPathComponent(newName)
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let err = DirSnapshot.validateFilename(trimmed) {
+            throw NSError(
+                domain: "MacExplorer.FileOps",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: err]
+            )
+        }
+        let dest = url.deletingLastPathComponent().appendingPathComponent(trimmed)
         try FileManager.default.moveItem(at: url, to: dest)
         return dest
     }

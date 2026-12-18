@@ -1338,13 +1338,13 @@ final class FileViewportView: NSView, NSTextFieldDelegate, NSDraggingSource {
             return
         }
         if let err = DirSnapshot.validateFilename(raw) {
+            cancelInlineRename()
             NSSound.beep()
             let alert = NSAlert()
             alert.messageText = "Invalid file name"
             alert.informativeText = err
             alert.alertStyle = .warning
             alert.runModal()
-            cancelInlineRename()
             return
         }
         cancelInlineRename()
@@ -1381,10 +1381,11 @@ final class FileViewportView: NSView, NSTextFieldDelegate, NSDraggingSource {
         guard !entries.isEmpty else { return }
 
         var dragItems: [NSDraggingItem] = []
-        for entry in entries.prefix(32) {
+        dragItems.reserveCapacity(entries.count)
+        let pt = convert(event.locationInWindow, from: nil)
+        for entry in entries {
             let item = NSDraggingItem(pasteboardWriter: entry.fullURL as NSURL)
             let icon = IconThumbCache.shared.icon(for: entry.fullURL, isDir: entry.isDir, size: 32)
-            let pt = convert(event.locationInWindow, from: nil)
             item.setDraggingFrame(CGRect(x: pt.x - 16, y: pt.y - 16, width: 32, height: 32), contents: icon)
             dragItems.append(item)
         }
