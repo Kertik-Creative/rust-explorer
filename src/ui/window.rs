@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +23,10 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
+};
+use windows::Win32::UI::Shell::{
+    SHAppBarMessage, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, ABM_GETSTATE,
+    ABS_AUTOHIDE, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW,
@@ -174,6 +178,7 @@ struct WindowInner {
     details_width_dip: f32,
     show_details_pane: bool,
     layout: LayoutMetrics,
+    cached_snapshot: Rc<Cell<(LayoutMetrics, ThemeTokens, u32)>>,
     hovered_caption: Option<CaptionButton>,
     pressed_caption: Option<CaptionButton>,
     tracking_client_leave: bool,
@@ -264,6 +269,7 @@ pub struct ExplorerWindowHost {
     hwnd: HWND,
     inner: Rc<RefCell<WindowInner>>,
     menu_host: Rc<RefCell<Option<Rc<ContextMenuHost>>>>,
+    cached_snapshot: Rc<Cell<(LayoutMetrics, ThemeTokens, u32)>>,
 }
 
 impl ExplorerWindowHost {
@@ -298,6 +304,7 @@ impl ExplorerWindowHost {
             config.show_details_pane,
         );
 
+        let cached_snapshot = Rc::new(Cell::new((layout, theme, initial_dpi)));
         let inner = Rc::new(RefCell::new(WindowInner {
             hwnd: HWND::default(),
             graphics: Rc::clone(&graphics),
@@ -314,6 +321,7 @@ impl ExplorerWindowHost {
             details_width_dip: config.details_width_dip,
             show_details_pane: config.show_details_pane,
             layout,
+            cached_snapshot: Rc::clone(&cached_snapshot),
             hovered_caption: None,
             pressed_caption: None,
             tracking_client_leave: false,
@@ -375,13 +383,15 @@ impl ExplorerWindowHost {
             let _ = unsafe { GetClientRect(hwnd, &mut rc) };
             let cw = (rc.right - rc.left).max(1) as u32;
             let ch = (rc.bottom - rc.top).max(1) as u32;
-            state.rt = WindowRenderTarget::new(
+            let mut rt = WindowRenderTarget::new(
                 hwnd,
                 graphics.d2d_factory.clone(),
                 cw,
                 ch,
                 actual_dpi,
             );
+            rt.set_dwrite_factory(graphics.dwrite_factory.clone());
+            state.rt = rt;
             let scale = 96.0 / actual_dpi as f32;
             state.layout = LayoutMetrics::compute(
                 cw as f32 * scale,
@@ -390,6 +400,9 @@ impl ExplorerWindowHost {
                 state.details_width_dip,
                 state.show_details_pane,
             );
+            state
+                .cached_snapshot
+                .set((state.layout, state.theme, state.dpi));
         }
 
         if config.visible {
@@ -402,6 +415,7 @@ impl ExplorerWindowHost {
             hwnd,
             inner,
             menu_host,
+            cached_snapshot,
         })
     }
 
@@ -428,15 +442,27 @@ impl ExplorerWindowHost {
     }
 
     pub fn layout(&self) -> LayoutMetrics {
-        self.inner.borrow().layout
+        if let Ok(state) = self.inner.try_borrow() {
+            state.layout
+        } else {
+            self.cached_snapshot.get().0
+        }
     }
 
     pub fn theme(&self) -> ThemeTokens {
-        self.inner.borrow().theme
+        if let Ok(state) = self.inner.try_borrow() {
+            state.theme
+        } else {
+            self.cached_snapshot.get().1
+        }
     }
 
     pub fn dpi(&self) -> u32 {
-        self.inner.borrow().dpi
+        if let Ok(state) = self.inner.try_borrow() {
+            state.dpi
+        } else {
+            self.cached_snapshot.get().2
+        }
     }
 
     pub fn set_pane_widths(
@@ -445,8 +471,7 @@ impl ExplorerWindowHost {
         details_width_dip: f32,
         show_details_pane: bool,
     ) {
-        {
-            let mut state = self.inner.borrow_mut();
+        if let Ok(mut state) = self.inner.try_borrow_mut() {
             state.nav_width_dip = nav_width_dip;
             state.details_width_dip = details_width_dip;
             state.show_details_pane = show_details_pane;
@@ -459,8 +484,11 @@ impl ExplorerWindowHost {
                 details_width_dip,
                 show_details_pane,
             );
+            state
+                .cached_snapshot
+                .set((state.layout, state.theme, state.dpi));
+            self.invalidate();
         }
-        self.invalidate();
     }
 
     pub fn set_title(&self, title: &str) {
@@ -802,7 +830,41 @@ fn dispatch_window_message(
                         ..Default::default()
                     };
                     if unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() {
-                        params.rgrc[0] = mi.rcWork;
+                        let mut rc = mi.rcWork;
+                        if rc == mi.rcMonitor {
+                            let mut abd = APPBARDATA {
+                                cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+                                ..Default::default()
+                            };
+                            let tb_state = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut abd) };
+                            if (tb_state & ABS_AUTOHIDE as usize) != 0 {
+                                for (edge, inset) in [
+                                    (ABE_BOTTOM, 0i32),
+                                    (ABE_TOP, 1),
+                                    (ABE_LEFT, 2),
+                                    (ABE_RIGHT, 3),
+                                ] {
+                                    let mut edge_abd = APPBARDATA {
+                                        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+                                        uEdge: edge,
+                                        rc: mi.rcMonitor,
+                                        ..Default::default()
+                                    };
+                                    if unsafe { SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &mut edge_abd) }
+                                        != 0
+                                    {
+                                        match inset {
+                                            0 => rc.bottom -= 2,
+                                            1 => rc.top += 2,
+                                            2 => rc.left += 2,
+                                            _ => rc.right -= 2,
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        params.rgrc[0] = rc;
                     }
                 }
                 return LRESULT(0);
@@ -970,6 +1032,9 @@ fn dispatch_window_message(
                         state.show_details_pane,
                     );
                     state.layout = new_layout;
+                    state
+                        .cached_snapshot
+                        .set((state.layout, state.theme, state.dpi));
                     let dpi = state.dpi;
                     state.handler.on_resize(&new_layout, dpi);
                 }
@@ -980,6 +1045,13 @@ fn dispatch_window_message(
         WM_DPICHANGED => {
             let new_dpi = ((wparam.0 & 0xFFFF) as u32).max(96);
             let suggested = unsafe { &*(lparam.0 as *const RECT) };
+            if let Ok(mut state) = inner_rc.try_borrow_mut() {
+                state.dpi = new_dpi;
+                state.rt.set_dpi(new_dpi);
+                state
+                    .cached_snapshot
+                    .set((state.layout, state.theme, new_dpi));
+            }
             unsafe {
                 let _ = SetWindowPos(
                     hwnd,
@@ -992,8 +1064,6 @@ fn dispatch_window_message(
                 );
             }
             if let Ok(mut state) = inner_rc.try_borrow_mut() {
-                state.dpi = new_dpi;
-                state.rt.set_dpi(new_dpi);
                 let mut rc = RECT::default();
                 let _ = unsafe { GetClientRect(hwnd, &mut rc) };
                 let cw = (rc.right - rc.left).max(1) as u32;
@@ -1008,6 +1078,9 @@ fn dispatch_window_message(
                     state.show_details_pane,
                 );
                 state.layout = new_layout;
+                state
+                    .cached_snapshot
+                    .set((state.layout, state.theme, new_dpi));
                 state.handler.on_dpi_changed(new_dpi, &new_layout);
             }
             unsafe {
@@ -1022,6 +1095,9 @@ fn dispatch_window_message(
             apply_dwm_frame_and_theme(hwnd, new_theme.is_dark);
             if let Ok(mut state) = inner_rc.try_borrow_mut() {
                 state.theme = new_theme;
+                state
+                    .cached_snapshot
+                    .set((state.layout, state.theme, state.dpi));
                 state.handler.on_theme_changed(&new_theme);
             }
             unsafe {
