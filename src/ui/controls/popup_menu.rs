@@ -27,6 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows_core::BOOL;
 
+use crate::core::config::SharedFolderConfig;
 use crate::core::snapshot::{Location, SortColumn, SortOrder, ViewMode};
 use crate::shell::to_wide_null;
 use crate::ui::layout::Rect;
@@ -56,6 +57,16 @@ pub enum PopupMenuAction {
     NavigateSibling(Location),
     SelectAll,
     Refresh,
+    ShareFolder { writable: bool, with_pin: bool },
+    ToggleShareWritable,
+    RotateSharePin,
+    ClearSharePin,
+    CopyShareAddress,
+    StopSharingFolder,
+    ConnectLanPeer,
+    OpenWindowsNetwork,
+    DownloadRemoteSelected,
+    EnterSharePin,
     Custom(u32),
 }
 
@@ -446,6 +457,235 @@ impl FluentPopupMenu {
                 action: PopupMenuAction::NavigateSibling(loc.clone()),
             })
             .collect()
+    }
+
+    /// Builds items for the `Share` dropdown when browsing a local filesystem folder.
+    pub fn build_share_menu_local(
+        existing: Option<&SharedFolderConfig>,
+        _local_addr: &str,
+    ) -> Vec<PopupMenuItem> {
+        if let Some(cfg) = existing {
+            let pin_label = cfg
+                .pin
+                .as_deref()
+                .filter(|p| !p.is_empty())
+                .map(|p| format!("PIN: {p} (Rotate PIN)"))
+                .unwrap_or_else(|| "Set 6-digit PIN".to_string());
+            let has_pin = cfg.pin.as_deref().is_some_and(|p| !p.is_empty());
+            let mut items = vec![
+                PopupMenuItem {
+                    id: 300,
+                    label: "Copy share address".to_string(),
+                    glyph: Some("\u{E8C8}"),
+                    shortcut: None,
+                    checked: false,
+                    enabled: true,
+                    separator_before: false,
+                    action: PopupMenuAction::CopyShareAddress,
+                },
+                PopupMenuItem {
+                    id: 301,
+                    label: "Allow editing (Read-Write)".to_string(),
+                    glyph: None,
+                    shortcut: None,
+                    checked: cfg.writable,
+                    enabled: true,
+                    separator_before: true,
+                    action: PopupMenuAction::ToggleShareWritable,
+                },
+                PopupMenuItem {
+                    id: 302,
+                    label: pin_label,
+                    glyph: Some("\u{E72E}"),
+                    shortcut: None,
+                    checked: has_pin,
+                    enabled: true,
+                    separator_before: false,
+                    action: PopupMenuAction::RotateSharePin,
+                },
+            ];
+            if has_pin {
+                items.push(PopupMenuItem {
+                    id: 303,
+                    label: "Remove PIN".to_string(),
+                    glyph: None,
+                    shortcut: None,
+                    checked: false,
+                    enabled: true,
+                    separator_before: false,
+                    action: PopupMenuAction::ClearSharePin,
+                });
+            }
+            items.push(PopupMenuItem {
+                id: 304,
+                label: "Stop sharing folder".to_string(),
+                glyph: Some("\u{E711}"),
+                shortcut: None,
+                checked: false,
+                enabled: true,
+                separator_before: true,
+                action: PopupMenuAction::StopSharingFolder,
+            });
+            items.push(PopupMenuItem {
+                id: 305,
+                label: "Connect to PC by IP...".to_string(),
+                glyph: Some("\u{E968}"),
+                shortcut: None,
+                checked: false,
+                enabled: true,
+                separator_before: true,
+                action: PopupMenuAction::ConnectLanPeer,
+            });
+            items
+        } else {
+            vec![
+                PopupMenuItem {
+                    id: 310,
+                    label: "Share folder (Read-only)".to_string(),
+                    glyph: Some("\u{E72D}"),
+                    shortcut: None,
+                    checked: false,
+                    enabled: true,
+                    separator_before: false,
+                    action: PopupMenuAction::ShareFolder {
+                        writable: false,
+                        with_pin: false,
+                    },
+                },
+                PopupMenuItem {
+                    id: 311,
+                    label: "Share folder (Read-Write)".to_string(),
+                    glyph: Some("\u{E70F}"),
+                    shortcut: None,
+                    checked: false,
+                    enabled: true,
+                    separator_before: false,
+                    action: PopupMenuAction::ShareFolder {
+                        writable: true,
+                        with_pin: false,
+                    },
+                },
+                PopupMenuItem {
+                    id: 312,
+                    label: "Share with 6-digit PIN".to_string(),
+                    glyph: Some("\u{E72E}"),
+                    shortcut: None,
+                    checked: false,
+                    enabled: true,
+                    separator_before: false,
+                    action: PopupMenuAction::ShareFolder {
+                        writable: true,
+                        with_pin: true,
+                    },
+                },
+                PopupMenuItem {
+                    id: 313,
+                    label: "Connect to PC by IP...".to_string(),
+                    glyph: Some("\u{E968}"),
+                    shortcut: None,
+                    checked: false,
+                    enabled: true,
+                    separator_before: true,
+                    action: PopupMenuAction::ConnectLanPeer,
+                },
+                PopupMenuItem {
+                    id: 314,
+                    label: "Open Network view".to_string(),
+                    glyph: Some("\u{E839}"),
+                    shortcut: None,
+                    checked: false,
+                    enabled: true,
+                    separator_before: false,
+                    action: PopupMenuAction::NavigateSibling(Location::Network),
+                },
+            ]
+        }
+    }
+
+    /// Builds items for the `Share` dropdown in `Location::Network`, `Home`, or `ThisPc`.
+    pub fn build_share_menu_network() -> Vec<PopupMenuItem> {
+        vec![
+            PopupMenuItem {
+                id: 320,
+                label: "Connect to PC by IP...".to_string(),
+                glyph: Some("\u{E968}"),
+                shortcut: None,
+                checked: false,
+                enabled: true,
+                separator_before: false,
+                action: PopupMenuAction::ConnectLanPeer,
+            },
+            PopupMenuItem {
+                id: 321,
+                label: "Open Network view".to_string(),
+                glyph: Some("\u{E839}"),
+                shortcut: None,
+                checked: false,
+                enabled: true,
+                separator_before: false,
+                action: PopupMenuAction::NavigateSibling(Location::Network),
+            },
+            PopupMenuItem {
+                id: 322,
+                label: "Open Windows Network".to_string(),
+                glyph: Some("\u{E8A7}"),
+                shortcut: None,
+                checked: false,
+                enabled: true,
+                separator_before: true,
+                action: PopupMenuAction::OpenWindowsNetwork,
+            },
+        ]
+    }
+
+    /// Builds items for the `Share` dropdown when browsing a remote `Location::LanShare`.
+    pub fn build_share_menu_remote(writable: bool, has_sel: bool) -> Vec<PopupMenuItem> {
+        vec![
+            PopupMenuItem {
+                id: 330,
+                label: "Download to Downloads".to_string(),
+                glyph: Some("\u{E896}"),
+                shortcut: None,
+                checked: false,
+                enabled: has_sel,
+                separator_before: false,
+                action: PopupMenuAction::DownloadRemoteSelected,
+            },
+            PopupMenuItem {
+                id: 331,
+                label: "Copy share address".to_string(),
+                glyph: Some("\u{E8C8}"),
+                shortcut: None,
+                checked: false,
+                enabled: true,
+                separator_before: false,
+                action: PopupMenuAction::CopyShareAddress,
+            },
+            PopupMenuItem {
+                id: 332,
+                label: "Enter / change PIN...".to_string(),
+                glyph: Some("\u{E72E}"),
+                shortcut: None,
+                checked: false,
+                enabled: true,
+                separator_before: true,
+                action: PopupMenuAction::EnterSharePin,
+            },
+            PopupMenuItem {
+                id: 333,
+                label: if writable {
+                    "Mode: Read-Write".to_string()
+                } else {
+                    "Mode: Read-only".to_string()
+                },
+                glyph: None,
+                shortcut: None,
+                checked: writable,
+                enabled: false,
+                separator_before: true,
+                action: PopupMenuAction::Refresh,
+            },
+        ]
     }
 
     /// Creates and displays a rounded Fluent Direct2D popup menu anchored at `(anchor_screen_x, anchor_screen_y)`.

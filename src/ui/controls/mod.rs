@@ -2,6 +2,7 @@ pub mod command_bar;
 pub mod details_pane;
 pub mod home_view;
 pub mod inline_edit;
+pub mod lan_dialog;
 pub mod nav_bar;
 pub mod nav_pane;
 pub mod popup_menu;

@@ -8,6 +8,7 @@ A fast, pure-Rust File Explorer alternative for Windows 11 built directly on Win
 - **Multi-Tab & Multi-Window:** Tab strip with tear-off into new windows and drag-merge back into existing windows, plus navigation history (`Back`, `Forward`, `Up`), breadcrumb dropdowns, and inline address/search/rename editing.
 - **Fast Directory Engine:** Packed UTF-8 `DirSnapshot` arena, Windows `CompareStringEx` natural sorting, virtualized viewport (`Details`, `List`, `Tiles`, and `Small`/`Medium`/`Large`/`Extra Large Icons`), background directory scanning, `ReadDirectoryChangesW` live watching, and cancellable recursive search.
 - **Full Windows Shell Integration:** `IFileOperation` copy/move/delete/recycle/rename/new folder, OLE clipboard (`CF_HDROP` + cut/copy), OLE drag-and-drop, native Shell context menus, Recycle Bin view/restore/delete/empty, `KnownFolders` navigation pane, and Windows Properties (`Alt+Enter`).
+- **Local Network Folder Sharing:** Share any local folder between two `rust-explorer` instances on your LAN via the **Share** command-bar button with per-share **Read-only** / **Read-Write** permissions, optional **6-digit PIN** protection, automatic UDP multicast discovery (`239.255.77.88:45777`) under **Network**, or direct IP connection (`lan://<ip>:45778/<share_id>`).
 - **Single-Instance IPC:** Ensures concurrent launches forward paths to the active window over a user-scoped named pipe.
 
 ## Installation

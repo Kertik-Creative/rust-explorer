@@ -125,6 +125,60 @@ impl NavBarState {
                 rect: Rect::ZERO,
                 chevron_rect: Rect::ZERO,
             }],
+            Location::Network => vec![BreadcrumbSegment {
+                label: "Network".to_string(),
+                target: Location::Network,
+                rect: Rect::ZERO,
+                chevron_rect: Rect::ZERO,
+            }],
+            Location::LanShare {
+                addr,
+                host_name,
+                share_id,
+                share_name,
+                rel_path,
+            } => {
+                let mut segs = vec![
+                    BreadcrumbSegment {
+                        label: "Network".to_string(),
+                        target: Location::Network,
+                        rect: Rect::ZERO,
+                        chevron_rect: Rect::ZERO,
+                    },
+                    BreadcrumbSegment {
+                        label: format!("{share_name} ({host_name})"),
+                        target: Location::LanShare {
+                            addr: addr.clone(),
+                            host_name: host_name.clone(),
+                            share_id: share_id.clone(),
+                            share_name: share_name.clone(),
+                            rel_path: String::new(),
+                        },
+                        rect: Rect::ZERO,
+                        chevron_rect: Rect::ZERO,
+                    },
+                ];
+                let mut acc = String::new();
+                for part in rel_path.split(['/', '\\']).filter(|s| !s.is_empty()) {
+                    if !acc.is_empty() {
+                        acc.push('/');
+                    }
+                    acc.push_str(part);
+                    segs.push(BreadcrumbSegment {
+                        label: part.to_string(),
+                        target: Location::LanShare {
+                            addr: addr.clone(),
+                            host_name: host_name.clone(),
+                            share_id: share_id.clone(),
+                            share_name: share_name.clone(),
+                            rel_path: acc.clone(),
+                        },
+                        rect: Rect::ZERO,
+                        chevron_rect: Rect::ZERO,
+                    });
+                }
+                segs
+            }
             Location::Path(path) => {
                 let mut segs = vec![BreadcrumbSegment {
                     label: "This PC".to_string(),

@@ -900,6 +900,19 @@ pub fn format_location_for_edit(loc: &crate::core::snapshot::Location) -> String
         crate::core::snapshot::Location::Home => "Home".to_string(),
         crate::core::snapshot::Location::ThisPc => "This PC".to_string(),
         crate::core::snapshot::Location::RecycleBin => "Recycle Bin".to_string(),
+        crate::core::snapshot::Location::Network => "Network".to_string(),
+        crate::core::snapshot::Location::LanShare {
+            addr,
+            share_id,
+            rel_path,
+            ..
+        } => {
+            if rel_path.is_empty() {
+                format!("lan://{addr}/{share_id}")
+            } else {
+                format!("lan://{addr}/{share_id}/{rel_path}")
+            }
+        }
         crate::core::snapshot::Location::Path(p) => p.to_string_lossy().into_owned(),
     }
 }
@@ -910,10 +923,30 @@ pub fn parse_address_input(raw: &str) -> Option<crate::core::snapshot::Location>
     if s.is_empty() {
         return None;
     }
+    if let Some(rest) = s
+        .strip_prefix("lan://")
+        .or_else(|| s.strip_prefix("LAN://"))
+    {
+        let mut parts = rest.trim_matches('/').splitn(3, '/');
+        let addr = parts.next()?.trim();
+        let share_id = parts.next()?.trim();
+        if addr.is_empty() || share_id.is_empty() {
+            return None;
+        }
+        let rel_path = parts.next().unwrap_or("").trim_matches('/').to_string();
+        return Some(crate::core::snapshot::Location::LanShare {
+            addr: addr.to_string(),
+            host_name: addr.to_string(),
+            share_id: share_id.to_string(),
+            share_name: share_id.to_string(),
+            rel_path,
+        });
+    }
     match s.to_ascii_lowercase().as_str() {
         "home" => Some(crate::core::snapshot::Location::Home),
         "this pc" => Some(crate::core::snapshot::Location::ThisPc),
         "recycle bin" => Some(crate::core::snapshot::Location::RecycleBin),
+        "network" => Some(crate::core::snapshot::Location::Network),
         _ => {
             let mut p = PathBuf::from(s);
             if s.len() == 2 && s.as_bytes()[1] == b':' {

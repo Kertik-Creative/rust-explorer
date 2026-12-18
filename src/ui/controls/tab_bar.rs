@@ -145,7 +145,23 @@ impl TabState {
                 }
                 _ => Some(Location::ThisPc),
             },
-            Location::Home | Location::ThisPc | Location::RecycleBin => None,
+            Location::LanShare {
+                addr,
+                host_name,
+                share_id,
+                share_name,
+                rel_path,
+            } => match crate::core::lan_share::pop_rel_path(rel_path) {
+                Some(parent_rel) => Some(Location::LanShare {
+                    addr: addr.clone(),
+                    host_name: host_name.clone(),
+                    share_id: share_id.clone(),
+                    share_name: share_name.clone(),
+                    rel_path: parent_rel,
+                }),
+                None => Some(Location::Network),
+            },
+            Location::Home | Location::ThisPc | Location::RecycleBin | Location::Network => None,
         }
     }
 }
@@ -155,6 +171,25 @@ pub fn location_title(loc: &Location) -> String {
         Location::Home => "Home".to_string(),
         Location::ThisPc => "This PC".to_string(),
         Location::RecycleBin => "Recycle Bin".to_string(),
+        Location::Network => "Network".to_string(),
+        Location::LanShare {
+            host_name,
+            share_name,
+            rel_path,
+            ..
+        } => {
+            let trimmed = rel_path.trim_matches(['/', '\\']);
+            if trimmed.is_empty() {
+                format!("{share_name} ({host_name})")
+            } else {
+                trimmed
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("{share_name} ({host_name})"))
+            }
+        }
         Location::Path(p) => {
             if let Some(name) = p.file_name() {
                 let s = name.to_string_lossy();
@@ -177,6 +212,8 @@ pub(crate) fn location_glyph(loc: &Location) -> &'static str {
         Location::Home => "\u{E80F}",
         Location::ThisPc => "\u{E7F4}",
         Location::RecycleBin => "\u{E74D}",
+        Location::Network => "\u{E968}",
+        Location::LanShare { .. } => "\u{E839}",
         Location::Path(_) => "\u{E8B7}",
     }
 }

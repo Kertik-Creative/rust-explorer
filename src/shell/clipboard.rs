@@ -6,13 +6,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use windows::core::{implement, w, BOOL, HRESULT, Ref, Result as WinResult};
 use windows::Win32::Foundation::{
-    GlobalFree, DV_E_FORMATETC, DV_E_TYMED, E_INVALIDARG, E_NOTIMPL, HGLOBAL, POINT, S_FALSE, S_OK,
+    GlobalFree, DV_E_FORMATETC, DV_E_TYMED, E_INVALIDARG, E_NOTIMPL, HANDLE, HGLOBAL, POINT,
+    S_FALSE, S_OK,
 };
 use windows::Win32::System::Com::{
     IAdviseSink, IDataObject, IDataObject_Impl, IEnumFORMATETC, IEnumFORMATETC_Impl,
     IEnumSTATDATA, DVASPECT_CONTENT, FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
 };
-use windows::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
+};
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
 };
@@ -380,6 +384,54 @@ pub fn flush_clipboard() -> Result<(), String> {
 pub fn clear_clipboard() -> Result<(), String> {
     let _com = crate::shell::StaComGuard::init()?;
     unsafe { OleSetClipboard(None) }.map_err(|e| format!("OleSetClipboard(None) failed: {e}"))
+}
+
+/// Copies a plain Unicode string (`CF_UNICODETEXT`) onto the Windows clipboard.
+pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
+    const CF_UNICODETEXT_ID: u32 = 13;
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let byte_len = wide.len() * std::mem::size_of::<u16>();
+
+    let hglobal = unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, byte_len) }
+        .map_err(|e| format!("GlobalAlloc failed: {e}"))?;
+    let ptr = unsafe { GlobalLock(hglobal) };
+    if ptr.is_null() {
+        unsafe {
+            let _ = GlobalFree(Some(hglobal));
+        }
+        return Err("GlobalLock failed".to_string());
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr.cast::<u16>(), wide.len());
+        let _ = GlobalUnlock(hglobal);
+    }
+
+    unsafe { OpenClipboard(None) }.map_err(|e| {
+        unsafe {
+            let _ = GlobalFree(Some(hglobal));
+        }
+        format!("OpenClipboard failed: {e}")
+    })?;
+
+    if let Err(e) = unsafe { EmptyClipboard() } {
+        unsafe {
+            let _ = CloseClipboard();
+            let _ = GlobalFree(Some(hglobal));
+        }
+        return Err(format!("EmptyClipboard failed: {e}"));
+    }
+
+    let set_res = unsafe { SetClipboardData(CF_UNICODETEXT_ID, Some(HANDLE(hglobal.0))) };
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    if let Err(e) = set_res {
+        unsafe {
+            let _ = GlobalFree(Some(hglobal));
+        }
+        return Err(format!("SetClipboardData(CF_UNICODETEXT) failed: {e}"));
+    }
+    Ok(())
 }
 
 /// Reads `CF_HDROP` file paths and `CFSTR_PREFERREDDROPEFFECT` (`Copy` vs `Move`) from the OLE clipboard.

@@ -10,6 +10,14 @@ pub enum Location {
     Home,
     ThisPc,
     RecycleBin,
+    Network,
+    LanShare {
+        addr: String,
+        host_name: String,
+        share_id: String,
+        share_name: String,
+        rel_path: String,
+    },
     Path(PathBuf),
 }
 

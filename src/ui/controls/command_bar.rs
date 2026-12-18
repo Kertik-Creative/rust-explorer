@@ -19,6 +19,7 @@ pub enum CommandId {
     Delete,
     Restore,
     EmptyRecycleBin,
+    Share,
     Sort,
     View,
     More,
@@ -155,6 +156,18 @@ impl CommandBarState {
                 rect: Rect::ZERO,
             },
             CommandButton {
+                id: CommandId::Share,
+                label: "Share",
+                glyph: "\u{E72D}",
+                show_label: true,
+                has_dropdown: true,
+                visible: true,
+                enabled: true,
+                active: false,
+                separator_before: true,
+                rect: Rect::ZERO,
+            },
+            CommandButton {
                 id: CommandId::Sort,
                 label: "Sort",
                 glyph: "\u{E8CB}",
@@ -214,7 +227,8 @@ impl CommandBarState {
     }
 
     /// Recomputes enabled/visible flags for all command-bar actions based on active `Location`,
-    /// selection count, clipboard availability, item count, and details pane state.
+    /// selection count, clipboard availability, item count, details pane state, and remote share
+    /// writability.
     pub fn update(
         &mut self,
         location: &Location,
@@ -222,32 +236,39 @@ impl CommandBarState {
         can_paste: bool,
         item_count: usize,
         details_open: bool,
+        lan_writable: bool,
     ) {
         let is_fs = matches!(location, Location::Path(_));
+        let is_lan_share = matches!(location, Location::LanShare { .. });
         let is_recycle = matches!(location, Location::RecycleBin);
         let has_sel = selection_count > 0;
+        let can_write = is_fs || (is_lan_share && lan_writable);
 
         for btn in &mut self.buttons {
             match btn.id {
                 CommandId::New => {
                     btn.visible = !is_recycle;
-                    btn.enabled = is_fs;
+                    btn.enabled = can_write;
                 }
-                CommandId::Cut | CommandId::Copy => {
+                CommandId::Cut => {
                     btn.visible = !is_recycle;
                     btn.enabled = is_fs && has_sel;
                 }
+                CommandId::Copy => {
+                    btn.visible = !is_recycle;
+                    btn.enabled = (is_fs || is_lan_share) && has_sel;
+                }
                 CommandId::Paste => {
                     btn.visible = !is_recycle;
-                    btn.enabled = is_fs && can_paste;
+                    btn.enabled = can_write && can_paste;
                 }
                 CommandId::Rename => {
                     btn.visible = !is_recycle;
-                    btn.enabled = is_fs && selection_count == 1;
+                    btn.enabled = can_write && selection_count == 1;
                 }
                 CommandId::Delete => {
                     btn.visible = true;
-                    btn.enabled = (is_fs || is_recycle) && has_sel;
+                    btn.enabled = (is_fs || is_recycle || (is_lan_share && lan_writable)) && has_sel;
                     btn.separator_before = false;
                 }
                 CommandId::Restore => {
@@ -259,6 +280,10 @@ impl CommandBarState {
                     btn.visible = is_recycle;
                     btn.enabled = is_recycle && item_count > 0;
                     btn.separator_before = false;
+                }
+                CommandId::Share => {
+                    btn.visible = !is_recycle;
+                    btn.enabled = true;
                 }
                 CommandId::Sort | CommandId::View | CommandId::More => {
                     btn.visible = true;
@@ -453,7 +478,7 @@ mod tests {
 
         // Home and ThisPc disable New, Paste, Rename, Delete, Cut, Copy.
         for virtual_loc in [Location::Home, Location::ThisPc] {
-            bar.update(&virtual_loc, 1, true, 5, false);
+            bar.update(&virtual_loc, 1, true, 5, false, false);
             assert!(!bar.is_enabled(CommandId::New));
             assert!(!bar.is_enabled(CommandId::Cut));
             assert!(!bar.is_enabled(CommandId::Copy));
@@ -465,7 +490,7 @@ mod tests {
         }
 
         // RecycleBin disables New/Paste/Rename and adapts Restore/EmptyRecycleBin.
-        bar.update(&Location::RecycleBin, 0, true, 0, false);
+        bar.update(&Location::RecycleBin, 0, true, 0, false, false);
         assert!(!bar.is_enabled(CommandId::New));
         assert!(!bar.is_enabled(CommandId::Paste));
         assert!(!bar.is_enabled(CommandId::Rename));
@@ -474,23 +499,24 @@ mod tests {
         assert!(!bar.is_enabled(CommandId::Restore));
         assert!(!bar.is_enabled(CommandId::EmptyRecycleBin));
 
-        bar.update(&Location::RecycleBin, 2, false, 3, false);
+        bar.update(&Location::RecycleBin, 2, false, 3, false, false);
         assert!(bar.is_enabled(CommandId::Restore));
         assert!(bar.is_enabled(CommandId::EmptyRecycleBin));
         assert!(bar.is_enabled(CommandId::Delete));
 
         // Filesystem Location::Path with no selection: New enabled, Paste follows clipboard.
         let fs_loc = Location::Path(PathBuf::from(r"C:\Temp"));
-        bar.update(&fs_loc, 0, false, 10, false);
+        bar.update(&fs_loc, 0, false, 10, false, false);
         assert!(bar.is_enabled(CommandId::New));
         assert!(!bar.is_enabled(CommandId::Cut));
         assert!(!bar.is_enabled(CommandId::Copy));
         assert!(!bar.is_enabled(CommandId::Paste));
         assert!(!bar.is_enabled(CommandId::Rename));
         assert!(!bar.is_enabled(CommandId::Delete));
+        assert!(bar.is_enabled(CommandId::Share));
 
         // Single selected item + clipboard enables Cut, Copy, Paste, Rename, Delete.
-        bar.update(&fs_loc, 1, true, 10, true);
+        bar.update(&fs_loc, 1, true, 10, true, false);
         assert!(bar.is_enabled(CommandId::New));
         assert!(bar.is_enabled(CommandId::Cut));
         assert!(bar.is_enabled(CommandId::Copy));
@@ -499,5 +525,28 @@ mod tests {
         assert!(bar.is_enabled(CommandId::Delete));
         assert!(!bar.is_visible(CommandId::Restore));
         assert!(!bar.is_visible(CommandId::EmptyRecycleBin));
+
+        // Remote LAN share: Copy works even read-only; New/Paste/Rename/Delete follow lan_writable.
+        let lan_loc = Location::LanShare {
+            addr: "192.168.1.50:45778".to_string(),
+            host_name: "DESKTOP-PEER".to_string(),
+            share_id: "s1".to_string(),
+            share_name: "Projects".to_string(),
+            rel_path: String::new(),
+        };
+        bar.update(&lan_loc, 1, true, 4, false, false);
+        assert!(bar.is_enabled(CommandId::Copy));
+        assert!(!bar.is_enabled(CommandId::Cut));
+        assert!(!bar.is_enabled(CommandId::New));
+        assert!(!bar.is_enabled(CommandId::Paste));
+        assert!(!bar.is_enabled(CommandId::Rename));
+        assert!(!bar.is_enabled(CommandId::Delete));
+
+        bar.update(&lan_loc, 1, true, 4, false, true);
+        assert!(bar.is_enabled(CommandId::New));
+        assert!(bar.is_enabled(CommandId::Copy));
+        assert!(bar.is_enabled(CommandId::Paste));
+        assert!(bar.is_enabled(CommandId::Rename));
+        assert!(bar.is_enabled(CommandId::Delete));
     }
 }

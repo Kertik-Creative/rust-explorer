@@ -16,6 +16,16 @@ pub struct FolderViewPrefs {
     pub sort_order: SortOrder,
 }
 
+/// Configuration for a locally shared folder exposed over the LAN.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedFolderConfig {
+    pub share_id: String,
+    pub path: PathBuf,
+    pub name: String,
+    pub writable: bool,
+    pub pin: Option<String>,
+}
+
 /// Application-local configuration persisted under `%APPDATA%\rust-explorer\config.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -27,6 +37,7 @@ pub struct AppConfig {
     pub details_pane_width_dip: f32,
     pub pinned_folders: Vec<PathBuf>,
     pub folder_prefs: HashMap<String, FolderViewPrefs>,
+    pub shared_folders: Vec<SharedFolderConfig>,
 }
 
 impl Default for AppConfig {
@@ -39,6 +50,7 @@ impl Default for AppConfig {
             details_pane_width_dip: 280.0,
             pinned_folders: Vec::new(),
             folder_prefs: HashMap::new(),
+            shared_folders: Vec::new(),
         }
     }
 }
@@ -146,6 +158,13 @@ mod tests {
             details_pane_width_dip: 310.0,
             pinned_folders: vec![PathBuf::from("C:\\Projects"), PathBuf::from("D:\\Media")],
             folder_prefs: prefs,
+            shared_folders: vec![SharedFolderConfig {
+                share_id: "testshare1".to_string(),
+                path: PathBuf::from("C:\\Projects"),
+                name: "Projects".to_string(),
+                writable: true,
+                pin: Some("123456".to_string()),
+            }],
         };
 
         cfg.save_to_path(&cfg_path).expect("save config");

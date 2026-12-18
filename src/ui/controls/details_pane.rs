@@ -285,20 +285,40 @@ impl DetailsPaneState {
 
         if selected_count == 0 {
             let heading = location_title(location);
-            let loc_str = match location {
-                Location::Path(p) => p.to_string_lossy().into_owned(),
-                _ => heading.clone(),
-            };
+            let mut fields = Vec::new();
+            match location {
+                Location::Path(p) => {
+                    fields.push(("Location".to_string(), p.to_string_lossy().into_owned()));
+                }
+                Location::LanShare {
+                    addr,
+                    host_name,
+                    share_id,
+                    rel_path,
+                    ..
+                } => {
+                    fields.push(("Host".to_string(), format!("{host_name} ({addr})")));
+                    fields.push((
+                        "Address".to_string(),
+                        if rel_path.is_empty() {
+                            format!("lan://{addr}/{share_id}")
+                        } else {
+                            format!("lan://{addr}/{share_id}/{rel_path}")
+                        },
+                    ));
+                }
+                _ => {
+                    fields.push(("Location".to_string(), heading.clone()));
+                }
+            }
+            fields.push(("Items".to_string(), format!("{}", view_indices.len())));
             return DetailsContent {
                 heading,
                 preview: DetailsPreview::Glyph {
                     glyph: location_glyph(location),
                     accent: true,
                 },
-                fields: vec![
-                    ("Location".to_string(), loc_str),
-                    ("Items".to_string(), format!("{}", view_indices.len())),
-                ],
+                fields,
             };
         }
 

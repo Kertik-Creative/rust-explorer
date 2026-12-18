@@ -32,6 +32,12 @@ pub fn location_filesystem_path(location: &Location) -> Result<&Path, String> {
         Location::RecycleBin => {
             Err("Virtual location 'Recycle Bin' does not support standard filesystem operations.".to_string())
         }
+        Location::Network => {
+            Err("Virtual location 'Network' does not have a local filesystem path.".to_string())
+        }
+        Location::LanShare { .. } => {
+            Err("Remote LAN share does not have a local filesystem path.".to_string())
+        }
     }
 }
 

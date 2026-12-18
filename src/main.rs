@@ -33,6 +33,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use rust_explorer::core::config::{AppConfig, FolderViewPrefs};
+use rust_explorer::core::lan_share::{
+    generate_six_digit_pin, join_rel_path, lan_create_dir, lan_delete, lan_download_file,
+    lan_list_dir, lan_rename, lan_upload_path_recursive, DiscoveredPeer, LanError, LanShareService,
+    RemoteEntry,
+};
 use rust_explorer::core::scanner::{
     enumerate_drives, list_subdirs, scan_directory, DriveInfo, ScanError,
 };
@@ -43,8 +48,8 @@ use rust_explorer::core::snapshot::{
 use rust_explorer::core::sort::{build_view_indices, find_typeahead_index};
 use rust_explorer::core::watcher::DirWatcher;
 use rust_explorer::shell::clipboard::{
-    clear_clipboard, copy_paths_to_clipboard, has_clipboard_paths, read_paths_from_clipboard,
-    ClipboardEffect,
+    clear_clipboard, copy_paths_to_clipboard, copy_text_to_clipboard, has_clipboard_paths,
+    read_paths_from_clipboard, ClipboardEffect,
 };
 use rust_explorer::shell::context_menu::ContextMenuHost;
 use rust_explorer::shell::dnd::{register_drop_target, revoke_drop_target, start_drag_drop};
@@ -65,6 +70,7 @@ use rust_explorer::ui::controls::home_view::{HomeViewHit, HomeViewState};
 use rust_explorer::ui::controls::inline_edit::{
     InlineEditEvent, InlineEditMode, InlineEditOverlay, WM_INLINE_EDIT_EVENT,
 };
+use rust_explorer::ui::controls::lan_dialog::prompt_text_dialog;
 use rust_explorer::ui::controls::nav_bar::{NavBarState, NavHit};
 use rust_explorer::ui::controls::nav_pane::{NavNodeTarget, NavPaneAction, NavPaneHit, NavPaneState};
 use rust_explorer::ui::controls::popup_menu::{FluentPopupMenu, PopupMenuAction};
@@ -175,6 +181,26 @@ pub fn parse_address_input(raw: &str) -> Option<Location> {
         return None;
     }
 
+    if let Some(rest) = trimmed
+        .strip_prefix("lan://")
+        .or_else(|| trimmed.strip_prefix("LAN://"))
+    {
+        let mut parts = rest.trim_matches('/').splitn(3, '/');
+        let addr = parts.next()?.trim();
+        let share_id = parts.next()?.trim();
+        if addr.is_empty() || share_id.is_empty() {
+            return None;
+        }
+        let rel_path = parts.next().unwrap_or("").trim_matches('/').to_string();
+        return Some(Location::LanShare {
+            addr: addr.to_string(),
+            host_name: addr.to_string(),
+            share_id: share_id.to_string(),
+            share_name: share_id.to_string(),
+            rel_path,
+        });
+    }
+
     let lower = trimmed.to_ascii_lowercase();
     match lower.as_str() {
         "home" => return Some(Location::Home),
@@ -182,6 +208,7 @@ pub fn parse_address_input(raw: &str) -> Option<Location> {
         "recycle bin" | "recyclebin" | "shell:recyclebinfolder" => {
             return Some(Location::RecycleBin);
         }
+        "network" => return Some(Location::Network),
         _ => {}
     }
 
@@ -299,6 +326,13 @@ fn location_key(loc: &Location) -> String {
         Location::Home => "virtual:home".to_string(),
         Location::ThisPc => "virtual:this_pc".to_string(),
         Location::RecycleBin => "virtual:recycle_bin".to_string(),
+        Location::Network => "virtual:network".to_string(),
+        Location::LanShare {
+            addr,
+            share_id,
+            rel_path,
+            ..
+        } => format!("lan://{addr}/{share_id}/{rel_path}").to_ascii_lowercase(),
         Location::Path(p) => p.to_string_lossy().to_ascii_lowercase(),
     }
 }
@@ -308,6 +342,19 @@ fn location_edit_text(loc: &Location) -> String {
         Location::Home => "Home".to_string(),
         Location::ThisPc => "This PC".to_string(),
         Location::RecycleBin => "Recycle Bin".to_string(),
+        Location::Network => "Network".to_string(),
+        Location::LanShare {
+            addr,
+            share_id,
+            rel_path,
+            ..
+        } => {
+            if rel_path.is_empty() {
+                format!("lan://{addr}/{share_id}")
+            } else {
+                format!("lan://{addr}/{share_id}/{rel_path}")
+            }
+        }
         Location::Path(p) => p.to_string_lossy().into_owned(),
     }
 }
@@ -322,6 +369,8 @@ struct TabExtra {
     pending_scroll: Option<f32>,
     pending_rename_after_scan: Option<String>,
     selection_version: u64,
+    lan_writable: bool,
+    network_targets: Vec<Location>,
 }
 
 impl TabExtra {
@@ -336,6 +385,8 @@ impl TabExtra {
             pending_scroll: None,
             pending_rename_after_scan: None,
             selection_version: tab_id << 32,
+            lan_writable: false,
+            network_targets: Vec::new(),
         }
     }
 }
@@ -401,6 +452,21 @@ struct FileOpCompletion {
     error: Option<String>,
 }
 
+struct LanListCompletion {
+    tab_id: u64,
+    generation: u64,
+    location: Location,
+    result: Result<(Vec<RemoteEntry>, bool), LanError>,
+}
+
+struct LanOpCompletion {
+    tab_id: u64,
+    copied_local_paths: Option<Vec<PathBuf>>,
+    open_after_download: Option<PathBuf>,
+    refresh_tab: bool,
+    error: Option<String>,
+}
+
 #[derive(Default)]
 struct AsyncMailbox {
     scans: VecDeque<ScanCompletion>,
@@ -412,10 +478,14 @@ struct AsyncMailbox {
     ipc_opens: VecDeque<Option<PathBuf>>,
     drops: VecDeque<DropFilesEvent>,
     file_ops: VecDeque<FileOpCompletion>,
+    lan_listings: VecDeque<LanListCompletion>,
+    lan_ops: VecDeque<LanOpCompletion>,
+    lan_manual_connects: VecDeque<(u64, Result<DiscoveredPeer, LanError>)>,
 }
 
 enum PopupKind {
     CommandNew,
+    CommandShare,
     CommandSort,
     CommandView,
     CommandMore,
@@ -473,6 +543,19 @@ enum ControllerCmd {
         title: String,
     },
     ExecuteFileOp(FileOpCmd),
+    PromptConnectLanPeer {
+        hwnd: HWND,
+        tab_id: u64,
+    },
+    PromptLanPin {
+        hwnd: HWND,
+        tab_id: u64,
+        addr: String,
+        host_name: String,
+        share_id: String,
+        share_name: String,
+        invalid_previous: bool,
+    },
     NewWindow(Location),
     RefreshDrives,
     SaveConfig,
@@ -537,6 +620,61 @@ enum FileOpCmd {
         anchor_x_px: i32,
         anchor_y_px: i32,
     },
+    LanCopyToClipboard {
+        tab_id: u64,
+        addr: String,
+        share_id: String,
+        rel_path: String,
+        file_names: Vec<String>,
+        pin: Option<String>,
+    },
+    LanDownloadToDir {
+        tab_id: u64,
+        addr: String,
+        share_id: String,
+        rel_path: String,
+        file_names: Vec<String>,
+        dest_dir: PathBuf,
+        pin: Option<String>,
+    },
+    LanOpenFile {
+        tab_id: u64,
+        addr: String,
+        share_id: String,
+        rel_path: String,
+        file_name: String,
+        pin: Option<String>,
+    },
+    LanUploadPaths {
+        tab_id: u64,
+        addr: String,
+        share_id: String,
+        rel_path: String,
+        paths: Vec<PathBuf>,
+        pin: Option<String>,
+    },
+    LanCreateDir {
+        tab_id: u64,
+        addr: String,
+        share_id: String,
+        rel_path: String,
+        pin: Option<String>,
+    },
+    LanRename {
+        tab_id: u64,
+        addr: String,
+        share_id: String,
+        rel_path: String,
+        new_name: String,
+        pin: Option<String>,
+    },
+    LanDelete {
+        tab_id: u64,
+        addr: String,
+        share_id: String,
+        rel_paths: Vec<String>,
+        pin: Option<String>,
+    },
 }
 
 type TabRouteMap = Mutex<HashMap<u64, (isize, Arc<AtomicBool>)>>;
@@ -553,6 +691,9 @@ struct SharedAppContext {
     mailbox: Arc<Mutex<AsyncMailbox>>,
     active_hwnd: Arc<AtomicUsize>,
     tab_routes: Arc<TabRouteMap>,
+    lan_service: Arc<LanShareService>,
+    lan_peers_dirty: Arc<AtomicBool>,
+    lan_pins: HashMap<(String, String), String>,
 }
 
 impl SharedAppContext {
@@ -675,7 +816,7 @@ impl WindowModel {
         dpi: u32,
         theme: ThemeTokens,
     ) -> Self {
-        let (nav_w, details_w, show_details, show_ext, kf, drives, pinned) = {
+        let (nav_w, details_w, show_details, show_ext, kf, drives, pinned, lan_peers) = {
             let s = shared.borrow();
             (
                 s.config.nav_pane_width_dip,
@@ -685,6 +826,7 @@ impl WindowModel {
                 s.known_folders.clone(),
                 s.drives.clone(),
                 s.config.pinned_folders.clone(),
+                s.lan_service.peers(),
             )
         };
 
@@ -697,6 +839,8 @@ impl WindowModel {
         tab_bar.tabs[0] = initial_tab;
         let mut viewport = ViewportState::new();
         viewport.show_extensions = show_ext;
+        let mut nav_pane = NavPaneState::new(&kf, &pinned, &drives);
+        nav_pane.set_lan_peers(&lan_peers);
 
         let mut model = Self {
             hwnd,
@@ -706,7 +850,7 @@ impl WindowModel {
             tab_extras: vec![initial_extra],
             nav_bar: NavBarState::new(),
             command_bar: CommandBarState::new(),
-            nav_pane: NavPaneState::new(&kf, &pinned, &drives),
+            nav_pane,
             home_view: HomeViewState::new(),
             viewport,
             details_pane: DetailsPaneState::new(),
@@ -852,6 +996,7 @@ impl WindowModel {
         let can_paste = self.can_paste;
         let show_ext = self.shared.borrow().config.show_extensions;
         let show_details = self.show_details_pane;
+        let lan_writable = self.active_extra().lan_writable;
 
         let (loc, view_mode, sort_col, sort_order, scroll_offset, item_count, sel_count, sel_bytes, loading, title) = {
             let idx = self.tab_bar.active_idx;
@@ -927,8 +1072,14 @@ impl WindowModel {
         self.nav_bar.progress = if loading { Some(0.45) } else { None };
         self.nav_bar.compute_layout(&self.layout, &loc);
 
-        self.command_bar
-            .update(&loc, sel_count, can_paste, item_count, show_details);
+        self.command_bar.update(
+            &loc,
+            sel_count,
+            can_paste,
+            item_count,
+            show_details,
+            lan_writable,
+        );
         self.command_bar.compute_layout(self.layout.command_bar);
 
         self.status_bar
@@ -1109,6 +1260,131 @@ impl WindowModel {
                                 tab_id,
                                 generation: gen,
                                 items,
+                            });
+                        }
+                        SharedAppContext::wake_tab(
+                            &tab_routes,
+                            tab_id,
+                            WM_APP_DRAIN_CMDS,
+                            WPARAM(0),
+                        );
+                    });
+            }
+            Location::Network => {
+                self.tab_extras[tab_idx].recycle_items.clear();
+                self.tab_extras[tab_idx].network_targets.clear();
+                self.tab_extras[tab_idx].lan_writable = false;
+                self.tab_extras[tab_idx].loading = false;
+
+                let (peers, local_shares, local_addr) = {
+                    let s = self.shared.borrow();
+                    (
+                        s.lan_service.peers(),
+                        s.lan_service.local_shares(),
+                        s.lan_service.local_addr_display(),
+                    )
+                };
+                let mut snap = DirSnapshot::with_capacity(peers.len() * 2 + local_shares.len());
+                let mut targets = Vec::new();
+                for peer in &peers {
+                    for share in &peer.shares {
+                        let mode = if share.writable { "Read-Write" } else { "Read-only" };
+                        let pin_tag = if share.pin_required { " · PIN" } else { "" };
+                        let detail = format!("{mode}{pin_tag} · {}", peer.addr);
+                        snap.push_entry(
+                            &format!("{} ({})", share.name, peer.host_name),
+                            &detail,
+                            0,
+                            0,
+                            0,
+                            0,
+                            -1,
+                            EntryFlags::DIR,
+                        );
+                        targets.push(Location::LanShare {
+                            addr: peer.addr.clone(),
+                            host_name: peer.host_name.clone(),
+                            share_id: share.share_id.clone(),
+                            share_name: share.name.clone(),
+                            rel_path: String::new(),
+                        });
+                    }
+                }
+                for cfg in &local_shares {
+                    let mode = if cfg.writable { "Read-Write" } else { "Read-only" };
+                    let pin_tag = if cfg.pin.as_deref().is_some_and(|p| !p.is_empty()) {
+                        " · PIN"
+                    } else {
+                        ""
+                    };
+                    let detail = format!("Shared by you ({mode}{pin_tag}) · {local_addr}");
+                    snap.push_entry(
+                        &format!("{} (This PC)", cfg.name),
+                        &detail,
+                        0,
+                        0,
+                        0,
+                        0,
+                        -1,
+                        EntryFlags::DIR,
+                    );
+                    targets.push(Location::Path(cfg.path.clone()));
+                }
+                if targets.is_empty() {
+                    self.tab_extras[tab_idx].status_error = Some(
+                        "No LAN shares discovered yet. Use Share -> Connect to PC by IP, or share a folder from another Rust Explorer."
+                            .to_string(),
+                    );
+                }
+                self.tab_extras[tab_idx].network_targets = targets;
+                self.tab_bar.tabs[tab_idx].snapshot = snap;
+                self.rebuild_tab_view_indices(tab_idx);
+                self.tab_bar.tabs[tab_idx].selection.clear();
+                self.bump_tab_selection_version(tab_idx);
+                if tab_idx == self.tab_bar.active_idx {
+                    self.sync_ui_from_active_tab();
+                }
+            }
+            Location::LanShare {
+                addr,
+                host_name,
+                share_id,
+                share_name,
+                rel_path,
+            } => {
+                self.tab_extras[tab_idx].loading = true;
+                self.tab_extras[tab_idx].recycle_items.clear();
+                self.tab_extras[tab_idx].network_targets.clear();
+                if tab_idx == self.tab_bar.active_idx {
+                    self.sync_ui_from_active_tab();
+                }
+                let (mailbox, tab_routes, pin) = {
+                    let s = self.shared.borrow();
+                    (
+                        Arc::clone(&s.mailbox),
+                        Arc::clone(&s.tab_routes),
+                        s.lan_pins
+                            .get(&(addr.clone(), share_id.clone()))
+                            .cloned(),
+                    )
+                };
+                let loc_for_res = Location::LanShare {
+                    addr: addr.clone(),
+                    host_name,
+                    share_id: share_id.clone(),
+                    share_name,
+                    rel_path: rel_path.clone(),
+                };
+                let _ = std::thread::Builder::new()
+                    .name("lan-list".to_string())
+                    .spawn(move || {
+                        let result = lan_list_dir(&addr, &share_id, &rel_path, pin.as_deref());
+                        if let Ok(mut mb) = mailbox.lock() {
+                            mb.lan_listings.push_back(LanListCompletion {
+                                tab_id,
+                                generation: gen,
+                                location: loc_for_res,
+                                result,
                             });
                         }
                         SharedAppContext::wake_tab(
@@ -1345,9 +1621,14 @@ impl WindowModel {
     }
 
     fn open_rename_edit(&mut self) {
-        let Location::Path(_) = self.active_tab().location else {
-            return;
+        let can_rename = match self.active_tab().location {
+            Location::Path(_) => true,
+            Location::LanShare { .. } => self.active_extra().lan_writable,
+            _ => false,
         };
+        if !can_rename {
+            return;
+        }
         if self.active_tab().selection.len() != 1 {
             return;
         }
@@ -1489,7 +1770,7 @@ impl WindowModel {
                 self.tab_bar.tabs[tab_idx].search_handle = Some(handle);
                 self.sync_ui_from_active_tab();
             }
-            Location::RecycleBin => {
+            Location::RecycleBin | Location::Network | Location::LanShare { .. } => {
                 self.tab_bar.tabs[tab_idx].search_active = true;
                 self.rebuild_tab_view_indices(tab_idx);
                 self.sync_ui_from_active_tab();
@@ -1525,12 +1806,125 @@ impl WindowModel {
             .collect()
     }
 
+    fn share_menu_target_dir(&self) -> Option<PathBuf> {
+        let selected = self.selected_filesystem_paths();
+        if selected.len() == 1 && selected[0].is_dir() {
+            return Some(selected[0].clone());
+        }
+        if let Location::Path(ref dir) = self.active_tab().location {
+            Some(dir.clone())
+        } else {
+            None
+        }
+    }
+
+    fn selected_remote_names(&self, include_dirs: bool) -> Vec<String> {
+        let tab = self.active_tab();
+        let mut sorted_vis: Vec<usize> = tab.selection.iter().copied().collect();
+        sorted_vis.sort_unstable();
+        sorted_vis
+            .into_iter()
+            .filter_map(|vi| tab.view_indices.get(vi))
+            .filter_map(|&ei| {
+                let is_dir = tab.snapshot.entry(ei as usize).flags.contains(EntryFlags::DIR);
+                if include_dirs || !is_dir {
+                    Some(tab.snapshot.name_str(ei as usize).to_string())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn unique_remote_folder_name(&self) -> String {
+        let snap = &self.active_tab().snapshot;
+        let mut existing = HashSet::new();
+        for i in 0..snap.len() {
+            existing.insert(snap.name_str(i).to_ascii_lowercase());
+        }
+        if !existing.contains("new folder") {
+            return "New folder".to_string();
+        }
+        for n in 2..10_000 {
+            let cand = format!("New folder ({n})");
+            if !existing.contains(&cand.to_ascii_lowercase()) {
+                return cand;
+            }
+        }
+        "New folder (10000)".to_string()
+    }
+
     fn activate_selected_item(&mut self) {
         let loc = self.active_tab().location.clone();
         if Self::is_home_or_this_pc(&loc) {
             if let Some(id) = self.home_view.selected {
                 if let Some(target) = self.home_view.card_location(id) {
                     self.navigate_active_to(target);
+                }
+            }
+            return;
+        }
+        if matches!(loc, Location::Network) {
+            let target = self
+                .active_tab()
+                .selection
+                .iter()
+                .next()
+                .and_then(|&vi| self.active_tab().view_indices.get(vi))
+                .and_then(|&ei| self.active_extra().network_targets.get(ei as usize))
+                .cloned();
+            if let Some(dest) = target {
+                self.navigate_active_to(dest);
+            }
+            return;
+        }
+        if let Location::LanShare {
+            addr,
+            host_name,
+            share_id,
+            share_name,
+            rel_path,
+        } = loc
+        {
+            let tab = self.active_tab();
+            if tab.selection.len() == 1 {
+                if let Some(&vi) = tab.selection.iter().next() {
+                    if let Some(&ei) = tab.view_indices.get(vi) {
+                        let name = tab.snapshot.name_str(ei as usize).to_string();
+                        let is_dir = tab
+                            .snapshot
+                            .entry(ei as usize)
+                            .flags
+                            .contains(EntryFlags::DIR);
+                        if is_dir {
+                            self.navigate_active_to(Location::LanShare {
+                                addr,
+                                host_name,
+                                share_id,
+                                share_name,
+                                rel_path: join_rel_path(&rel_path, &name),
+                            });
+                        } else {
+                            let tab_id = self.active_extra().tab_id;
+                            let pin = self
+                                .shared
+                                .borrow()
+                                .lan_pins
+                                .get(&(addr.clone(), share_id.clone()))
+                                .cloned();
+                            self.shared.borrow().push_cmd(
+                                ControllerCmd::ExecuteFileOp(FileOpCmd::LanOpenFile {
+                                    tab_id,
+                                    addr,
+                                    share_id,
+                                    rel_path,
+                                    file_name: name,
+                                    pin,
+                                }),
+                                Some(self.hwnd),
+                            );
+                        }
+                    }
                 }
             }
             return;
@@ -1695,6 +2089,36 @@ impl WindowModel {
                 }
             }
             CommandId::Copy => {
+                if let Location::LanShare {
+                    addr,
+                    share_id,
+                    rel_path,
+                    ..
+                } = self.active_tab().location.clone()
+                {
+                    let file_names = self.selected_remote_names(false);
+                    if !file_names.is_empty() {
+                        let tab_id = self.active_extra().tab_id;
+                        let pin = self
+                            .shared
+                            .borrow()
+                            .lan_pins
+                            .get(&(addr.clone(), share_id.clone()))
+                            .cloned();
+                        self.shared.borrow().push_cmd(
+                            ControllerCmd::ExecuteFileOp(FileOpCmd::LanCopyToClipboard {
+                                tab_id,
+                                addr,
+                                share_id,
+                                rel_path,
+                                file_names,
+                                pin,
+                            }),
+                            Some(self.hwnd),
+                        );
+                    }
+                    return;
+                }
                 let paths = self.selected_filesystem_paths();
                 if !paths.is_empty() {
                     self.shared.borrow().push_cmd(
@@ -1718,6 +2142,35 @@ impl WindowModel {
                         }),
                         Some(self.hwnd),
                     );
+                } else if let Location::LanShare {
+                    addr,
+                    share_id,
+                    rel_path,
+                    ..
+                } = self.active_tab().location.clone()
+                {
+                    if self.active_extra().lan_writable {
+                        if let Some((paths, _)) = read_paths_from_clipboard() {
+                            let tab_id = self.active_extra().tab_id;
+                            let pin = self
+                                .shared
+                                .borrow()
+                                .lan_pins
+                                .get(&(addr.clone(), share_id.clone()))
+                                .cloned();
+                            self.shared.borrow().push_cmd(
+                                ControllerCmd::ExecuteFileOp(FileOpCmd::LanUploadPaths {
+                                    tab_id,
+                                    addr,
+                                    share_id,
+                                    rel_path,
+                                    paths,
+                                    pin,
+                                }),
+                                Some(self.hwnd),
+                            );
+                        }
+                    }
                 }
             }
             CommandId::Rename => self.open_rename_edit(),
@@ -1745,6 +2198,38 @@ impl WindowModel {
                     }),
                     Some(self.hwnd),
                 );
+            }
+            CommandId::Share => {
+                if let Some(rect) = self.command_bar.button_rect(CommandId::Share) {
+                    let pt = client_dip_to_screen_pt(self.hwnd, rect.x, rect.bottom() + 2.0, self.dpi);
+                    let items = match self.active_tab().location {
+                        Location::Path(_) => {
+                            let target = self.share_menu_target_dir();
+                            let s = self.shared.borrow();
+                            let existing = target
+                                .as_deref()
+                                .and_then(|p| s.lan_service.find_share_by_path(p));
+                            let local_addr = s.lan_service.local_addr_display();
+                            FluentPopupMenu::build_share_menu_local(existing.as_ref(), &local_addr)
+                        }
+                        Location::LanShare { .. } => FluentPopupMenu::build_share_menu_remote(
+                            self.active_extra().lan_writable,
+                            !self.active_tab().selection.is_empty(),
+                        ),
+                        _ => FluentPopupMenu::build_share_menu_network(),
+                    };
+                    self.shared.borrow().push_cmd(
+                        ControllerCmd::OpenPopup {
+                            hwnd: self.hwnd,
+                            kind: PopupKind::CommandShare,
+                            anchor_x_px: pt.x,
+                            anchor_y_px: pt.y,
+                            items,
+                            open_cmd_btn: Some(CommandId::Share),
+                        },
+                        Some(self.hwnd),
+                    );
+                }
             }
             CommandId::Sort => {
                 if let Some(rect) = self.command_bar.button_rect(CommandId::Sort) {
@@ -1829,6 +2314,41 @@ impl WindowModel {
             }
             return;
         }
+        if let Location::LanShare {
+            addr,
+            share_id,
+            rel_path,
+            ..
+        } = self.active_tab().location.clone()
+        {
+            if self.active_extra().lan_writable {
+                let names = self.selected_remote_names(true);
+                if !names.is_empty() {
+                    let rel_paths: Vec<String> = names
+                        .into_iter()
+                        .map(|n| join_rel_path(&rel_path, &n))
+                        .collect();
+                    let tab_id = self.active_extra().tab_id;
+                    let pin = self
+                        .shared
+                        .borrow()
+                        .lan_pins
+                        .get(&(addr.clone(), share_id.clone()))
+                        .cloned();
+                    self.shared.borrow().push_cmd(
+                        ControllerCmd::ExecuteFileOp(FileOpCmd::LanDelete {
+                            tab_id,
+                            addr,
+                            share_id,
+                            rel_paths,
+                            pin,
+                        }),
+                        Some(self.hwnd),
+                    );
+                }
+            }
+            return;
+        }
         let paths = self.selected_filesystem_paths();
         if !paths.is_empty() {
             let tab_id = self.active_extra().tab_id;
@@ -1894,6 +2414,36 @@ impl WindowModel {
                                 );
                             }
                         }
+                    } else if let Location::LanShare {
+                        addr,
+                        share_id,
+                        rel_path,
+                        ..
+                    } = self.active_tab().location.clone()
+                    {
+                        if self.active_extra().lan_writable {
+                            if let Some(&ei) = self.active_tab().view_indices.get(target_idx) {
+                                let old_name =
+                                    self.active_tab().snapshot.name_str(ei as usize).to_string();
+                                let pin = self
+                                    .shared
+                                    .borrow()
+                                    .lan_pins
+                                    .get(&(addr.clone(), share_id.clone()))
+                                    .cloned();
+                                self.shared.borrow().push_cmd(
+                                    ControllerCmd::ExecuteFileOp(FileOpCmd::LanRename {
+                                        tab_id,
+                                        addr,
+                                        share_id,
+                                        rel_path: join_rel_path(&rel_path, &old_name),
+                                        new_name,
+                                        pin,
+                                    }),
+                                    Some(self.hwnd),
+                                );
+                            }
+                        }
                     }
                 }
                 InlineEditEvent::ValidationFailed(_) => {
@@ -1953,6 +2503,33 @@ impl WindowModel {
                             }),
                             Some(self.hwnd),
                         );
+                    } else if let Location::LanShare {
+                        addr,
+                        share_id,
+                        rel_path,
+                        ..
+                    } = self.active_tab().location.clone()
+                    {
+                        if self.active_extra().lan_writable {
+                            let tab_id = self.active_extra().tab_id;
+                            let folder_name = self.unique_remote_folder_name();
+                            let pin = self
+                                .shared
+                                .borrow()
+                                .lan_pins
+                                .get(&(addr.clone(), share_id.clone()))
+                                .cloned();
+                            self.shared.borrow().push_cmd(
+                                ControllerCmd::ExecuteFileOp(FileOpCmd::LanCreateDir {
+                                    tab_id,
+                                    addr,
+                                    share_id,
+                                    rel_path: join_rel_path(&rel_path, &folder_name),
+                                    pin,
+                                }),
+                                Some(self.hwnd),
+                            );
+                        }
                     }
                     return true;
                 }
@@ -3502,6 +4079,29 @@ impl AppController {
         let known_folders = discover_known_folders();
         let mailbox = Arc::new(Mutex::new(AsyncMailbox::default()));
         let active_hwnd = Arc::new(AtomicUsize::new(0));
+        let lan_peers_dirty = Arc::new(AtomicBool::new(false));
+        let dirty_cb = Arc::clone(&lan_peers_dirty);
+        let wake_hwnd = Arc::clone(&active_hwnd);
+        let on_peers_changed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            dirty_cb.store(true, Ordering::Release);
+            let raw = wake_hwnd.load(Ordering::Acquire);
+            if raw != 0 {
+                let hwnd = HWND(raw as *mut std::ffi::c_void);
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), WM_APP_DRAIN_CMDS, WPARAM(0), LPARAM(0));
+                }
+            }
+        });
+        let lan_service = Arc::new(if post_quit_on_last_close {
+            LanShareService::start(config.shared_folders.clone(), on_peers_changed)?
+        } else {
+            LanShareService::start_for_test(
+                0,
+                false,
+                config.shared_folders.clone(),
+                on_peers_changed,
+            )?
+        });
 
         let shared = Rc::new(RefCell::new(SharedAppContext {
             graphics,
@@ -3515,6 +4115,9 @@ impl AppController {
             mailbox,
             active_hwnd,
             tab_routes: Arc::new(Mutex::new(HashMap::new())),
+            lan_service,
+            lan_peers_dirty,
+            lan_pins: HashMap::new(),
         }));
 
         let controller = Self {
@@ -3893,6 +4496,44 @@ impl AppController {
         }
     }
 
+    fn refresh_network_tabs(&mut self) {
+        let peers = self.shared.borrow().lan_service.peers();
+        for win in self.windows.values() {
+            let mut m = win.model.borrow_mut();
+            m.nav_pane.set_lan_peers(&peers);
+            let reload_indices: Vec<usize> = m
+                .tab_bar
+                .tabs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, t)| matches!(t.location, Location::Network).then_some(i))
+                .collect();
+            for tab_idx in reload_indices {
+                m.start_load_for_tab(tab_idx, true);
+            }
+            m.invalidate();
+        }
+    }
+
+    fn spawn_lan_op<F>(&self, tab_id: u64, op: F)
+    where
+        F: FnOnce() -> LanOpCompletion + Send + 'static,
+    {
+        let (mailbox, tab_routes) = {
+            let s = self.shared.borrow();
+            (Arc::clone(&s.mailbox), Arc::clone(&s.tab_routes))
+        };
+        let _ = std::thread::Builder::new()
+            .name("lan-op".to_string())
+            .spawn(move || {
+                let comp = op();
+                if let Ok(mut mb) = mailbox.lock() {
+                    mb.lan_ops.push_back(comp);
+                }
+                SharedAppContext::wake_tab(&tab_routes, tab_id, WM_APP_DRAIN_CMDS, WPARAM(0));
+            });
+    }
+
     fn spawn_file_op<F>(&self, tab_id: u64, op: F)
     where
         F: FnOnce() -> FileOpCompletion + Send + 'static,
@@ -3914,9 +4555,28 @@ impl AppController {
     }
 
     fn drain_async_mailbox(&mut self) {
-        let (scans, subdirs, bc_subdirs, recycles, batches, drives_list, ipc_opens, drops, file_ops) = {
+        let (
+            scans,
+            subdirs,
+            bc_subdirs,
+            recycles,
+            batches,
+            drives_list,
+            ipc_opens,
+            drops,
+            file_ops,
+            lan_listings,
+            lan_ops,
+            lan_manual_connects,
+            peers_dirty,
+        ) = {
             let s = self.shared.borrow();
+            let dirty = s.lan_peers_dirty.swap(false, Ordering::AcqRel);
             let Ok(mut mb) = s.mailbox.lock() else {
+                if dirty {
+                    drop(s);
+                    self.refresh_network_tabs();
+                }
                 return;
             };
             (
@@ -3929,8 +4589,16 @@ impl AppController {
                 mb.ipc_opens.drain(..).collect::<Vec<_>>(),
                 mb.drops.drain(..).collect::<Vec<_>>(),
                 mb.file_ops.drain(..).collect::<Vec<_>>(),
+                mb.lan_listings.drain(..).collect::<Vec<_>>(),
+                mb.lan_ops.drain(..).collect::<Vec<_>>(),
+                mb.lan_manual_connects.drain(..).collect::<Vec<_>>(),
+                dirty,
             )
         };
+
+        if peers_dirty {
+            self.refresh_network_tabs();
+        }
 
         for drives in drives_list {
             self.shared.borrow_mut().drives = drives.clone();
@@ -4170,31 +4838,232 @@ impl AppController {
         for drop in drops {
             let target = self.windows.get(&drop.hwnd_raw).and_then(|win| {
                 let m = win.model.borrow();
-                if let Location::Path(ref dir) = m.active_tab().location {
-                    Some((hwnd_key(win.host.hwnd()), m.active_extra().tab_id, dir.clone()))
-                } else {
-                    None
+                match m.active_tab().location.clone() {
+                    Location::Path(dir) => Some((
+                        hwnd_key(win.host.hwnd()),
+                        m.active_extra().tab_id,
+                        Some(dir),
+                        None,
+                    )),
+                    Location::LanShare {
+                        addr,
+                        share_id,
+                        rel_path,
+                        ..
+                    } if m.active_extra().lan_writable => {
+                        let pin = m
+                            .shared
+                            .borrow()
+                            .lan_pins
+                            .get(&(addr.clone(), share_id.clone()))
+                            .cloned();
+                        Some((
+                            hwnd_key(win.host.hwnd()),
+                            m.active_extra().tab_id,
+                            None,
+                            Some((addr, share_id, rel_path, pin)),
+                        ))
+                    }
+                    _ => None,
                 }
             });
-            if let Some((hwnd_raw, tab_id, dest)) = target {
-                let is_move = (drop.effect & DROPEFFECT_MOVE_BIT) != 0;
-                self.spawn_file_op(tab_id, move || {
-                    let owner = HWND(hwnd_raw as *mut std::ffi::c_void);
-                    let res = if is_move {
-                        op_move_items(owner, &drop.paths, &dest, false)
-                    } else {
-                        op_copy_items(owner, &drop.paths, &dest, false)
-                    };
-                    FileOpCompletion {
-                        tab_id,
-                        select_name: None,
-                        start_rename: false,
-                        clear_clipboard: false,
-                        preserve_scroll: true,
-                        clear_selection: false,
-                        error: res.err(),
+            match target {
+                Some((hwnd_raw, tab_id, Some(dest), None)) => {
+                    let is_move = (drop.effect & DROPEFFECT_MOVE_BIT) != 0;
+                    self.spawn_file_op(tab_id, move || {
+                        let owner = HWND(hwnd_raw as *mut std::ffi::c_void);
+                        let res = if is_move {
+                            op_move_items(owner, &drop.paths, &dest, false)
+                        } else {
+                            op_copy_items(owner, &drop.paths, &dest, false)
+                        };
+                        FileOpCompletion {
+                            tab_id,
+                            select_name: None,
+                            start_rename: false,
+                            clear_clipboard: false,
+                            preserve_scroll: true,
+                            clear_selection: false,
+                            error: res.err(),
+                        }
+                    });
+                }
+                Some((_, tab_id, None, Some((addr, share_id, rel_path, pin)))) => {
+                    self.spawn_lan_op(tab_id, move || {
+                        let mut first_err = None;
+                        for p in &drop.paths {
+                            if let Err(e) = lan_upload_path_recursive(
+                                &addr,
+                                &share_id,
+                                &rel_path,
+                                pin.as_deref(),
+                                p,
+                            ) {
+                                first_err = Some(e.to_string());
+                                break;
+                            }
+                        }
+                        LanOpCompletion {
+                            tab_id,
+                            copied_local_paths: None,
+                            open_after_download: None,
+                            refresh_tab: true,
+                            error: first_err,
+                        }
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        for listing in lan_listings {
+            if let Some((model_rc, tab_idx)) = self.find_window_and_tab(listing.tab_id) {
+                let mut m = model_rc.borrow_mut();
+                if m.tab_bar.tabs[tab_idx].generation != listing.generation {
+                    continue;
+                }
+                m.tab_extras[tab_idx].loading = false;
+                match listing.result {
+                    Ok((entries, writable)) => {
+                        m.tab_extras[tab_idx].lan_writable = writable;
+                        let mut snap = DirSnapshot::with_capacity(entries.len());
+                        for e in entries {
+                            let mut flags = EntryFlags::NONE;
+                            if e.is_dir {
+                                flags |= EntryFlags::DIR;
+                            }
+                            if e.readonly {
+                                flags |= EntryFlags::READONLY;
+                            }
+                            snap.push_entry(
+                                &e.name,
+                                "",
+                                e.size,
+                                e.modified_ft,
+                                e.created_ft,
+                                if e.is_dir { 0x10 } else { 0x20 },
+                                -1,
+                                flags,
+                            );
+                        }
+                        m.tab_bar.tabs[tab_idx].snapshot = snap;
+                        m.rebuild_tab_view_indices(tab_idx);
+                        if let Some(names) = m.tab_extras[tab_idx].pending_select_names.take() {
+                            m.tab_bar.tabs[tab_idx].selection = restore_selection_by_names(
+                                &m.tab_bar.tabs[tab_idx].snapshot,
+                                &m.tab_bar.tabs[tab_idx].view_indices,
+                                &names,
+                            );
+                        } else {
+                            m.tab_bar.tabs[tab_idx].selection.clear();
+                        }
+                        m.bump_tab_selection_version(tab_idx);
+                        if let Some(scroll) = m.tab_extras[tab_idx].pending_scroll.take() {
+                            m.tab_bar.tabs[tab_idx].scroll_offset = scroll;
+                        }
+                        if tab_idx == m.tab_bar.active_idx {
+                            m.sync_ui_from_active_tab();
+                        }
                     }
-                });
+                    Err(err @ LanError::PinRequired) | Err(err @ LanError::InvalidPin) => {
+                        m.tab_bar.tabs[tab_idx].snapshot = DirSnapshot::new();
+                        m.tab_bar.tabs[tab_idx].view_indices.clear();
+                        m.tab_extras[tab_idx].status_error = Some(err.to_string());
+                        if let Location::LanShare {
+                            addr,
+                            host_name,
+                            share_id,
+                            share_name,
+                            ..
+                        } = listing.location
+                        {
+                            let invalid_previous = matches!(err, LanError::InvalidPin);
+                            if invalid_previous {
+                                m.shared
+                                    .borrow_mut()
+                                    .lan_pins
+                                    .remove(&(addr.clone(), share_id.clone()));
+                            }
+                            let hwnd = m.hwnd;
+                            m.shared.borrow().push_cmd(
+                                ControllerCmd::PromptLanPin {
+                                    hwnd,
+                                    tab_id: listing.tab_id,
+                                    addr,
+                                    host_name,
+                                    share_id,
+                                    share_name,
+                                    invalid_previous,
+                                },
+                                Some(hwnd),
+                            );
+                        }
+                        if tab_idx == m.tab_bar.active_idx {
+                            m.sync_ui_from_active_tab();
+                        }
+                    }
+                    Err(err) => {
+                        m.tab_bar.tabs[tab_idx].snapshot = DirSnapshot::new();
+                        m.tab_bar.tabs[tab_idx].view_indices.clear();
+                        m.tab_extras[tab_idx].status_error = Some(err.to_string());
+                        if tab_idx == m.tab_bar.active_idx {
+                            m.sync_ui_from_active_tab();
+                        }
+                    }
+                }
+                m.invalidate();
+            }
+        }
+
+        for comp in lan_ops {
+            if let Some(paths) = comp.copied_local_paths {
+                let _ = copy_paths_to_clipboard(&paths, ClipboardEffect::Copy);
+            }
+            if let Some((model_rc, tab_idx)) = self.find_window_and_tab(comp.tab_id) {
+                let hwnd = {
+                    let mut m = model_rc.borrow_mut();
+                    m.can_paste = has_clipboard_paths();
+                    if let Some(err) = comp.error {
+                        m.tab_extras[tab_idx].status_error = Some(err);
+                        if tab_idx == m.tab_bar.active_idx {
+                            m.sync_ui_from_active_tab();
+                        }
+                    } else if comp.refresh_tab {
+                        m.start_load_for_tab(tab_idx, true);
+                    } else if tab_idx == m.tab_bar.active_idx {
+                        m.sync_ui_from_active_tab();
+                    }
+                    m.invalidate();
+                    m.hwnd
+                };
+                if let Some(open_path) = comp.open_after_download {
+                    let _ = shell_open_path(hwnd, &open_path, None);
+                }
+            }
+        }
+
+        for (tab_id, res) in lan_manual_connects {
+            match res {
+                Ok(_peer) => {
+                    self.refresh_network_tabs();
+                    if let Some((model_rc, tab_idx)) = self.find_window_and_tab(tab_id) {
+                        let mut m = model_rc.borrow_mut();
+                        m.tab_extras[tab_idx].status_error = None;
+                        if m.tab_bar.tabs[tab_idx].location == Location::Network {
+                            m.start_load_for_tab(tab_idx, false);
+                        } else if tab_idx == m.tab_bar.active_idx {
+                            m.navigate_active_to(Location::Network);
+                        }
+                        m.invalidate();
+                    }
+                }
+                Err(err) => {
+                    if let Some((model_rc, tab_idx)) = self.find_window_and_tab(tab_id) {
+                        let mut m = model_rc.borrow_mut();
+                        m.tab_extras[tab_idx].status_error = Some(err.to_string());
+                        m.invalidate();
+                    }
+                }
             }
         }
 
@@ -4293,89 +5162,299 @@ impl AppController {
                 self.open_popup_for_window(hwnd, kind, anchor_x_px, anchor_y_px, items, open_cmd_btn);
             }
             ControllerCmd::PopupAction { hwnd, action } => {
-                let Some(win) = self.windows.get(&hwnd_key(hwnd)) else {
-                    return;
-                };
-                let mut m = win.model.borrow_mut();
-                m.command_bar.open_menu = None;
-                m.active_popup = None;
-                match action {
-                    PopupMenuAction::NewFolder => {
-                        if let Location::Path(parent) = m.active_tab().location.clone() {
-                            let tab_id = m.active_extra().tab_id;
-                            m.shared.borrow().push_cmd(
-                                ControllerCmd::ExecuteFileOp(FileOpCmd::NewFolder {
-                                    hwnd,
-                                    tab_id,
-                                    parent,
-                                }),
-                                Some(hwnd),
-                            );
+                let mut need_network_refresh = false;
+                {
+                    let Some(win) = self.windows.get(&hwnd_key(hwnd)) else {
+                        return;
+                    };
+                    let mut m = win.model.borrow_mut();
+                    m.command_bar.open_menu = None;
+                    m.active_popup = None;
+                    match action {
+                        PopupMenuAction::NewFolder => {
+                            if let Location::Path(parent) = m.active_tab().location.clone() {
+                                let tab_id = m.active_extra().tab_id;
+                                m.shared.borrow().push_cmd(
+                                    ControllerCmd::ExecuteFileOp(FileOpCmd::NewFolder {
+                                        hwnd,
+                                        tab_id,
+                                        parent,
+                                    }),
+                                    Some(hwnd),
+                                );
+                            } else if let Location::LanShare {
+                                addr,
+                                share_id,
+                                rel_path,
+                                ..
+                            } = m.active_tab().location.clone()
+                            {
+                                if m.active_extra().lan_writable {
+                                    let tab_id = m.active_extra().tab_id;
+                                    let folder_name = m.unique_remote_folder_name();
+                                    let pin = m
+                                        .shared
+                                        .borrow()
+                                        .lan_pins
+                                        .get(&(addr.clone(), share_id.clone()))
+                                        .cloned();
+                                    m.shared.borrow().push_cmd(
+                                        ControllerCmd::ExecuteFileOp(FileOpCmd::LanCreateDir {
+                                            tab_id,
+                                            addr,
+                                            share_id,
+                                            rel_path: join_rel_path(&rel_path, &folder_name),
+                                            pin,
+                                        }),
+                                        Some(hwnd),
+                                    );
+                                }
+                            }
                         }
-                    }
-                    PopupMenuAction::NewTextDocument => {
-                        if let Location::Path(parent) = m.active_tab().location.clone() {
-                            let tab_id = m.active_extra().tab_id;
-                            m.shared.borrow().push_cmd(
-                                ControllerCmd::ExecuteFileOp(FileOpCmd::NewFile {
-                                    tab_id,
-                                    parent,
-                                }),
-                                Some(hwnd),
-                            );
+                        PopupMenuAction::NewTextDocument => {
+                            if let Location::Path(parent) = m.active_tab().location.clone() {
+                                let tab_id = m.active_extra().tab_id;
+                                m.shared.borrow().push_cmd(
+                                    ControllerCmd::ExecuteFileOp(FileOpCmd::NewFile {
+                                        tab_id,
+                                        parent,
+                                    }),
+                                    Some(hwnd),
+                                );
+                            }
                         }
-                    }
-                    PopupMenuAction::SortColumn(col) => m.set_sort(col, None),
-                    PopupMenuAction::SortOrder(ord) => {
-                        let col = m.active_tab().sort_col;
-                        m.set_sort(col, Some(ord));
-                    }
-                    PopupMenuAction::ViewMode(vm) => m.set_view_mode(vm),
-                    PopupMenuAction::ToggleShowHidden => {
-                        {
-                            let mut s = m.shared.borrow_mut();
-                            s.config.show_hidden = !s.config.show_hidden;
+                        PopupMenuAction::SortColumn(col) => m.set_sort(col, None),
+                        PopupMenuAction::SortOrder(ord) => {
+                            let col = m.active_tab().sort_col;
+                            m.set_sort(col, Some(ord));
                         }
-                        let idx = m.tab_bar.active_idx;
-                        m.rebuild_tab_view_indices(idx);
-                        m.sync_ui_from_active_tab();
-                        m.shared
-                            .borrow()
-                            .push_cmd(ControllerCmd::SaveConfig, Some(hwnd));
-                    }
-                    PopupMenuAction::ToggleShowExtensions => {
-                        {
-                            let mut s = m.shared.borrow_mut();
-                            s.config.show_extensions = !s.config.show_extensions;
-                        }
-                        m.sync_ui_from_active_tab();
-                        m.shared
-                            .borrow()
-                            .push_cmd(ControllerCmd::SaveConfig, Some(hwnd));
-                    }
-                    PopupMenuAction::ToggleDetailsPane => m.toggle_details_pane(),
-                    PopupMenuAction::NavigateHistory(loc)
-                    | PopupMenuAction::NavigateSibling(loc) => m.navigate_active_to(loc),
-                    PopupMenuAction::SelectAll => {
-                        if !WindowModel::is_home_or_this_pc(&m.active_tab().location) {
+                        PopupMenuAction::ViewMode(vm) => m.set_view_mode(vm),
+                        PopupMenuAction::ToggleShowHidden => {
+                            {
+                                let mut s = m.shared.borrow_mut();
+                                s.config.show_hidden = !s.config.show_hidden;
+                            }
                             let idx = m.tab_bar.active_idx;
-                            let count = m.tab_bar.tabs[idx].view_indices.len();
-                            let ModelParts {
-                                tab_bar, viewport, ..
-                            } = split_model(&mut m);
-                            viewport.select_all(count, &mut tab_bar.tabs[idx].selection);
-                            m.bump_tab_selection_version(idx);
+                            m.rebuild_tab_view_indices(idx);
                             m.sync_ui_from_active_tab();
+                            m.shared
+                                .borrow()
+                                .push_cmd(ControllerCmd::SaveConfig, Some(hwnd));
                         }
+                        PopupMenuAction::ToggleShowExtensions => {
+                            {
+                                let mut s = m.shared.borrow_mut();
+                                s.config.show_extensions = !s.config.show_extensions;
+                            }
+                            m.sync_ui_from_active_tab();
+                            m.shared
+                                .borrow()
+                                .push_cmd(ControllerCmd::SaveConfig, Some(hwnd));
+                        }
+                        PopupMenuAction::ToggleDetailsPane => m.toggle_details_pane(),
+                        PopupMenuAction::NavigateHistory(loc)
+                        | PopupMenuAction::NavigateSibling(loc) => m.navigate_active_to(loc),
+                        PopupMenuAction::SelectAll => {
+                            if !WindowModel::is_home_or_this_pc(&m.active_tab().location) {
+                                let idx = m.tab_bar.active_idx;
+                                let count = m.tab_bar.tabs[idx].view_indices.len();
+                                let ModelParts {
+                                    tab_bar, viewport, ..
+                                } = split_model(&mut m);
+                                viewport.select_all(count, &mut tab_bar.tabs[idx].selection);
+                                m.bump_tab_selection_version(idx);
+                                m.sync_ui_from_active_tab();
+                            }
+                        }
+                        PopupMenuAction::Refresh => m.refresh_active_tab(),
+                        PopupMenuAction::ShareFolder { writable, with_pin } => {
+                            if let Some(dir) = m.share_menu_target_dir() {
+                                let pin = with_pin.then(generate_six_digit_pin);
+                                let cfg = {
+                                    let mut s = m.shared.borrow_mut();
+                                    let cfg = s.lan_service.upsert_share(dir, writable, pin.clone());
+                                    s.config.shared_folders = s.lan_service.local_shares();
+                                    let uri = s.lan_service.share_lan_uri(&cfg.share_id);
+                                    let clip = if let Some(ref p) = cfg.pin {
+                                        format!("{uri} (PIN: {p})")
+                                    } else {
+                                        uri
+                                    };
+                                    let _ = copy_text_to_clipboard(&clip);
+                                    cfg
+                                };
+                                let _ = cfg;
+                                m.shared
+                                    .borrow()
+                                    .push_cmd(ControllerCmd::SaveConfig, Some(hwnd));
+                                need_network_refresh = true;
+                            }
+                        }
+                        PopupMenuAction::ToggleShareWritable => {
+                            if let Some(dir) = m.share_menu_target_dir() {
+                                let mut s = m.shared.borrow_mut();
+                                if let Some(cur) = s.lan_service.find_share_by_path(&dir) {
+                                    s.lan_service
+                                        .upsert_share(cur.path, !cur.writable, cur.pin);
+                                    s.config.shared_folders = s.lan_service.local_shares();
+                                    s.push_cmd(ControllerCmd::SaveConfig, Some(hwnd));
+                                    need_network_refresh = true;
+                                }
+                            }
+                        }
+                        PopupMenuAction::RotateSharePin => {
+                            if let Some(dir) = m.share_menu_target_dir() {
+                                let pin = generate_six_digit_pin();
+                                let mut s = m.shared.borrow_mut();
+                                if let Some(cur) = s.lan_service.find_share_by_path(&dir) {
+                                    let cfg = s.lan_service.upsert_share(
+                                        cur.path,
+                                        cur.writable,
+                                        Some(pin.clone()),
+                                    );
+                                    s.config.shared_folders = s.lan_service.local_shares();
+                                    let uri = s.lan_service.share_lan_uri(&cfg.share_id);
+                                    let _ = copy_text_to_clipboard(&format!("{uri} (PIN: {pin})"));
+                                    s.push_cmd(ControllerCmd::SaveConfig, Some(hwnd));
+                                    need_network_refresh = true;
+                                }
+                            }
+                        }
+                        PopupMenuAction::ClearSharePin => {
+                            if let Some(dir) = m.share_menu_target_dir() {
+                                let mut s = m.shared.borrow_mut();
+                                if let Some(cur) = s.lan_service.find_share_by_path(&dir) {
+                                    s.lan_service.upsert_share(cur.path, cur.writable, None);
+                                    s.config.shared_folders = s.lan_service.local_shares();
+                                    s.push_cmd(ControllerCmd::SaveConfig, Some(hwnd));
+                                    need_network_refresh = true;
+                                }
+                            }
+                        }
+                        PopupMenuAction::CopyShareAddress => match m.active_tab().location.clone() {
+                            Location::LanShare {
+                                addr,
+                                share_id,
+                                rel_path,
+                                ..
+                            } => {
+                                let uri = if rel_path.is_empty() {
+                                    format!("lan://{addr}/{share_id}")
+                                } else {
+                                    format!("lan://{addr}/{share_id}/{rel_path}")
+                                };
+                                let _ = copy_text_to_clipboard(&uri);
+                            }
+                            Location::Path(_) => {
+                                if let Some(dir) = m.share_menu_target_dir() {
+                                    let s = m.shared.borrow();
+                                    if let Some(cur) = s.lan_service.find_share_by_path(&dir) {
+                                        let uri = s.lan_service.share_lan_uri(&cur.share_id);
+                                        let text = if let Some(ref p) = cur.pin {
+                                            format!("{uri} (PIN: {p})")
+                                        } else {
+                                            uri
+                                        };
+                                        let _ = copy_text_to_clipboard(&text);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        },
+                        PopupMenuAction::StopSharingFolder => {
+                            if let Some(dir) = m.share_menu_target_dir() {
+                                let mut s = m.shared.borrow_mut();
+                                if s.lan_service.remove_share_by_path(&dir) {
+                                    s.config.shared_folders = s.lan_service.local_shares();
+                                    s.push_cmd(ControllerCmd::SaveConfig, Some(hwnd));
+                                    need_network_refresh = true;
+                                }
+                            }
+                        }
+                        PopupMenuAction::ConnectLanPeer => {
+                            let tab_id = m.active_extra().tab_id;
+                            m.shared.borrow().push_cmd(
+                                ControllerCmd::PromptConnectLanPeer { hwnd, tab_id },
+                                Some(hwnd),
+                            );
+                        }
+                        PopupMenuAction::OpenWindowsNetwork => {
+                            m.shared.borrow().push_cmd(
+                                ControllerCmd::ExecuteFileOp(FileOpCmd::OpenNetwork(hwnd)),
+                                Some(hwnd),
+                            );
+                        }
+                        PopupMenuAction::DownloadRemoteSelected => {
+                            if let Location::LanShare {
+                                addr,
+                                share_id,
+                                rel_path,
+                                ..
+                            } = m.active_tab().location.clone()
+                            {
+                                let file_names = m.selected_remote_names(false);
+                                if !file_names.is_empty() {
+                                    let tab_id = m.active_extra().tab_id;
+                                    let s = m.shared.borrow();
+                                    let dest_dir = s
+                                        .known_folders
+                                        .downloads
+                                        .clone()
+                                        .unwrap_or_else(std::env::temp_dir);
+                                    let pin = s
+                                        .lan_pins
+                                        .get(&(addr.clone(), share_id.clone()))
+                                        .cloned();
+                                    s.push_cmd(
+                                        ControllerCmd::ExecuteFileOp(FileOpCmd::LanDownloadToDir {
+                                            tab_id,
+                                            addr,
+                                            share_id,
+                                            rel_path,
+                                            file_names,
+                                            dest_dir,
+                                            pin,
+                                        }),
+                                        Some(hwnd),
+                                    );
+                                }
+                            }
+                        }
+                        PopupMenuAction::EnterSharePin => {
+                            if let Location::LanShare {
+                                addr,
+                                host_name,
+                                share_id,
+                                share_name,
+                                ..
+                            } = m.active_tab().location.clone()
+                            {
+                                let tab_id = m.active_extra().tab_id;
+                                m.shared.borrow().push_cmd(
+                                    ControllerCmd::PromptLanPin {
+                                        hwnd,
+                                        tab_id,
+                                        addr,
+                                        host_name,
+                                        share_id,
+                                        share_name,
+                                        invalid_previous: false,
+                                    },
+                                    Some(hwnd),
+                                );
+                            }
+                        }
+                        PopupMenuAction::Custom(code) => match code {
+                            1 => m.trigger_command_action(CommandId::Restore),
+                            2 => m.trigger_command_action(CommandId::EmptyRecycleBin),
+                            _ => {}
+                        },
                     }
-                    PopupMenuAction::Refresh => m.refresh_active_tab(),
-                    PopupMenuAction::Custom(code) => match code {
-                        1 => m.trigger_command_action(CommandId::Restore),
-                        2 => m.trigger_command_action(CommandId::EmptyRecycleBin),
-                        _ => {}
-                    },
+                    m.invalidate();
                 }
-                m.invalidate();
+                if need_network_refresh {
+                    self.refresh_network_tabs();
+                }
             }
             ControllerCmd::OpenShellContextMenu {
                 hwnd,
@@ -4480,6 +5559,76 @@ impl AppController {
             }
             ControllerCmd::NewWindow(loc) => {
                 let _ = self.open_window(loc, true, None);
+            }
+            ControllerCmd::PromptConnectLanPeer { hwnd, tab_id } => {
+                if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                    return;
+                }
+                if let Some(raw_addr) = prompt_text_dialog(
+                    hwnd,
+                    "Connect to Rust Explorer on LAN",
+                    "Enter the other PC's IP or IP:port (e.g. 192.168.1.42:45778):",
+                    "",
+                    false,
+                ) {
+                    let trimmed = raw_addr.trim().to_string();
+                    if !trimmed.is_empty() {
+                        let (lan_service, mailbox, tab_routes) = {
+                            let s = self.shared.borrow();
+                            (
+                                Arc::clone(&s.lan_service),
+                                Arc::clone(&s.mailbox),
+                                Arc::clone(&s.tab_routes),
+                            )
+                        };
+                        let _ = std::thread::Builder::new()
+                            .name("lan-connect".to_string())
+                            .spawn(move || {
+                                let res = lan_service.connect_manual_peer(&trimmed);
+                                if let Ok(mut mb) = mailbox.lock() {
+                                    mb.lan_manual_connects.push_back((tab_id, res));
+                                }
+                                SharedAppContext::wake_tab(
+                                    &tab_routes,
+                                    tab_id,
+                                    WM_APP_DRAIN_CMDS,
+                                    WPARAM(0),
+                                );
+                            });
+                    }
+                }
+            }
+            ControllerCmd::PromptLanPin {
+                hwnd,
+                tab_id,
+                addr,
+                host_name,
+                share_id,
+                share_name,
+                invalid_previous,
+            } => {
+                if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                    return;
+                }
+                let prompt = if invalid_previous {
+                    format!("Incorrect PIN for \"{share_name}\" on {host_name}.\nEnter 6-digit PIN:")
+                } else {
+                    format!("Enter 6-digit PIN to open \"{share_name}\" on {host_name}:")
+                };
+                if let Some(pin) = prompt_text_dialog(hwnd, "Enter Share PIN", &prompt, "", true) {
+                    let cleaned = pin.trim().to_string();
+                    if !cleaned.is_empty() {
+                        self.shared
+                            .borrow_mut()
+                            .lan_pins
+                            .insert((addr, share_id), cleaned);
+                        if let Some((model_rc, tab_idx)) = self.find_window_and_tab(tab_id) {
+                            let mut m = model_rc.borrow_mut();
+                            m.start_load_for_tab(tab_idx, false);
+                            m.invalidate();
+                        }
+                    }
+                }
             }
             ControllerCmd::RefreshDrives => self.spawn_drives_refresh(),
             ControllerCmd::SaveConfig => self.shared.borrow().save_config(),
@@ -4705,6 +5854,206 @@ impl AppController {
                             WPARAM(0),
                         );
                     });
+            }
+            FileOpCmd::LanCopyToClipboard {
+                tab_id,
+                addr,
+                share_id,
+                rel_path,
+                file_names,
+                pin,
+            } => {
+                self.spawn_lan_op(tab_id, move || {
+                    let cache_dir = std::env::temp_dir()
+                        .join("rust-explorer-lan-cache")
+                        .join(&share_id);
+                    let mut downloaded = Vec::with_capacity(file_names.len());
+                    for name in file_names {
+                        let remote_rel = join_rel_path(&rel_path, &name);
+                        let dest = cache_dir.join(&name);
+                        if let Err(e) =
+                            lan_download_file(&addr, &share_id, &remote_rel, pin.as_deref(), &dest)
+                        {
+                            return LanOpCompletion {
+                                tab_id,
+                                copied_local_paths: None,
+                                open_after_download: None,
+                                refresh_tab: false,
+                                error: Some(e.to_string()),
+                            };
+                        }
+                        downloaded.push(dest);
+                    }
+                    LanOpCompletion {
+                        tab_id,
+                        copied_local_paths: Some(downloaded),
+                        open_after_download: None,
+                        refresh_tab: false,
+                        error: None,
+                    }
+                });
+            }
+            FileOpCmd::LanDownloadToDir {
+                tab_id,
+                addr,
+                share_id,
+                rel_path,
+                file_names,
+                dest_dir,
+                pin,
+            } => {
+                self.spawn_lan_op(tab_id, move || {
+                    for name in file_names {
+                        let remote_rel = join_rel_path(&rel_path, &name);
+                        let dest = dest_dir.join(&name);
+                        if let Err(e) =
+                            lan_download_file(&addr, &share_id, &remote_rel, pin.as_deref(), &dest)
+                        {
+                            return LanOpCompletion {
+                                tab_id,
+                                copied_local_paths: None,
+                                open_after_download: None,
+                                refresh_tab: false,
+                                error: Some(e.to_string()),
+                            };
+                        }
+                    }
+                    LanOpCompletion {
+                        tab_id,
+                        copied_local_paths: None,
+                        open_after_download: None,
+                        refresh_tab: false,
+                        error: None,
+                    }
+                });
+            }
+            FileOpCmd::LanOpenFile {
+                tab_id,
+                addr,
+                share_id,
+                rel_path,
+                file_name,
+                pin,
+            } => {
+                self.spawn_lan_op(tab_id, move || {
+                    let remote_rel = join_rel_path(&rel_path, &file_name);
+                    let dest = std::env::temp_dir()
+                        .join("rust-explorer-lan-cache")
+                        .join(&share_id)
+                        .join(&file_name);
+                    match lan_download_file(&addr, &share_id, &remote_rel, pin.as_deref(), &dest) {
+                        Ok(_) => LanOpCompletion {
+                            tab_id,
+                            copied_local_paths: None,
+                            open_after_download: Some(dest),
+                            refresh_tab: false,
+                            error: None,
+                        },
+                        Err(e) => LanOpCompletion {
+                            tab_id,
+                            copied_local_paths: None,
+                            open_after_download: None,
+                            refresh_tab: false,
+                            error: Some(e.to_string()),
+                        },
+                    }
+                });
+            }
+            FileOpCmd::LanUploadPaths {
+                tab_id,
+                addr,
+                share_id,
+                rel_path,
+                paths,
+                pin,
+            } => {
+                self.spawn_lan_op(tab_id, move || {
+                    let mut first_err = None;
+                    for p in &paths {
+                        if let Err(e) = lan_upload_path_recursive(
+                            &addr,
+                            &share_id,
+                            &rel_path,
+                            pin.as_deref(),
+                            p,
+                        ) {
+                            first_err = Some(e.to_string());
+                            break;
+                        }
+                    }
+                    LanOpCompletion {
+                        tab_id,
+                        copied_local_paths: None,
+                        open_after_download: None,
+                        refresh_tab: true,
+                        error: first_err,
+                    }
+                });
+            }
+            FileOpCmd::LanCreateDir {
+                tab_id,
+                addr,
+                share_id,
+                rel_path,
+                pin,
+            } => {
+                self.spawn_lan_op(tab_id, move || {
+                    let err = lan_create_dir(&addr, &share_id, &rel_path, pin.as_deref())
+                        .err()
+                        .map(|e| e.to_string());
+                    LanOpCompletion {
+                        tab_id,
+                        copied_local_paths: None,
+                        open_after_download: None,
+                        refresh_tab: err.is_none(),
+                        error: err,
+                    }
+                });
+            }
+            FileOpCmd::LanRename {
+                tab_id,
+                addr,
+                share_id,
+                rel_path,
+                new_name,
+                pin,
+            } => {
+                self.spawn_lan_op(tab_id, move || {
+                    let err = lan_rename(&addr, &share_id, &rel_path, &new_name, pin.as_deref())
+                        .err()
+                        .map(|e| e.to_string());
+                    LanOpCompletion {
+                        tab_id,
+                        copied_local_paths: None,
+                        open_after_download: None,
+                        refresh_tab: err.is_none(),
+                        error: err,
+                    }
+                });
+            }
+            FileOpCmd::LanDelete {
+                tab_id,
+                addr,
+                share_id,
+                rel_paths,
+                pin,
+            } => {
+                self.spawn_lan_op(tab_id, move || {
+                    let mut first_err = None;
+                    for rp in &rel_paths {
+                        if let Err(e) = lan_delete(&addr, &share_id, rp, pin.as_deref()) {
+                            first_err = Some(e.to_string());
+                            break;
+                        }
+                    }
+                    LanOpCompletion {
+                        tab_id,
+                        copied_local_paths: None,
+                        open_after_download: None,
+                        refresh_tab: true,
+                        error: first_err,
+                    }
+                });
             }
         }
     }
@@ -5408,5 +6757,66 @@ mod tests {
             parse_startup_path_arg(Some(unc)),
             Some(PathBuf::from(r"\\192.0.2.1\nonexistent_share\file.txt"))
         );
+    }
+
+    #[test]
+    fn test_parse_network_and_lan_address_inputs() {
+        assert_eq!(parse_address_input("  network "), Some(Location::Network));
+        assert_eq!(
+            parse_address_input("lan://192.168.1.42:45778/abc123/sub/folder"),
+            Some(Location::LanShare {
+                addr: "192.168.1.42:45778".to_string(),
+                host_name: "192.168.1.42:45778".to_string(),
+                share_id: "abc123".to_string(),
+                share_name: "abc123".to_string(),
+                rel_path: "sub/folder".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn test_share_command_bar_gating_for_lan_share_readonly_vs_writable() {
+        let _ole = OleGuard::init().expect("OLE init");
+        let mut ctrl = AppController::new(false).expect("AppController::new");
+        let loc = Location::LanShare {
+            addr: "127.0.0.1:45778".to_string(),
+            host_name: "PEER".to_string(),
+            share_id: "s1".to_string(),
+            share_name: "Docs".to_string(),
+            rel_path: String::new(),
+        };
+        let hwnd = ctrl.open_window(loc, false, None).expect("open window");
+
+        {
+            let win = &ctrl.windows[&hwnd_key(hwnd)];
+            let mut m = win.model.borrow_mut();
+            m.tab_bar.tabs[0].snapshot.push_entry(
+                "file.txt",
+                "",
+                10,
+                0,
+                0,
+                0x20,
+                -1,
+                EntryFlags::NONE,
+            );
+            m.rebuild_tab_view_indices(0);
+            m.tab_bar.tabs[0].selection.insert(0);
+            m.tab_extras[0].lan_writable = false;
+            m.sync_ui_from_active_tab();
+            assert!(m.command_bar.is_enabled(CommandId::Share));
+            assert!(m.command_bar.is_enabled(CommandId::Copy));
+            assert!(!m.command_bar.is_enabled(CommandId::New));
+            assert!(!m.command_bar.is_enabled(CommandId::Rename));
+            assert!(!m.command_bar.is_enabled(CommandId::Delete));
+
+            m.tab_extras[0].lan_writable = true;
+            m.sync_ui_from_active_tab();
+            assert!(m.command_bar.is_enabled(CommandId::New));
+            assert!(m.command_bar.is_enabled(CommandId::Rename));
+            assert!(m.command_bar.is_enabled(CommandId::Delete));
+        }
+
+        ctrl.remove_and_destroy_window(hwnd);
     }
 }

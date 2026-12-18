@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use crate::core::lan_share::DiscoveredPeer;
 use crate::core::scanner::DriveInfo;
 use crate::core::snapshot::Location;
 use crate::shell::known_folders::KnownFolders;
@@ -66,6 +67,7 @@ pub struct NavPaneState {
     quick_access_id: usize,
     onedrive_id: Option<usize>,
     this_pc_id: usize,
+    network_id: usize,
 }
 
 impl Default for NavPaneState {
@@ -92,6 +94,7 @@ impl NavPaneState {
             quick_access_id: 0,
             onedrive_id: None,
             this_pc_id: 0,
+            network_id: 0,
         };
         state.rebuild(known_folders, pinned_folders, drives);
         state
@@ -260,14 +263,15 @@ impl NavPaneState {
             label: "Network".to_string(),
             glyph: "\u{E968}",
             depth: 0,
-            target: NavNodeTarget::Network,
+            target: NavNodeTarget::Location(Location::Network),
             expandable: false,
-            expanded: false,
+            expanded: true,
             children_loaded: true,
             loading: false,
             drive_info: None,
             children: Vec::new(),
         });
+        self.network_id = net_id;
         self.root_ids.push(net_id);
 
         self.set_drives(drives);
@@ -313,6 +317,58 @@ impl NavPaneState {
         }
         self.nodes[self.this_pc_id].children = drive_ids;
         self.nodes[self.this_pc_id].children_loaded = true;
+        self.hovered_vis_idx = None;
+        self.hovered_chevron_vis_idx = None;
+        self.rebuild_visible_list();
+    }
+
+    pub fn set_lan_peers(&mut self, peers: &[DiscoveredPeer]) {
+        let mut peer_ids = Vec::with_capacity(peers.len());
+        for peer in peers {
+            let mut share_ids = Vec::with_capacity(peer.shares.len());
+            for share in &peer.shares {
+                let badge = if share.writable { "RW" } else { "RO" };
+                let lock = if share.pin_required { " [PIN]" } else { "" };
+                let label = format!("{} ({badge}{lock})", share.name);
+                let sid = self.push_node(NavTreeNode {
+                    id: 0,
+                    label,
+                    glyph: "\u{E839}",
+                    depth: 2,
+                    target: NavNodeTarget::Location(Location::LanShare {
+                        addr: peer.addr.clone(),
+                        host_name: peer.host_name.clone(),
+                        share_id: share.share_id.clone(),
+                        share_name: share.name.clone(),
+                        rel_path: String::new(),
+                    }),
+                    expandable: false,
+                    expanded: false,
+                    children_loaded: true,
+                    loading: false,
+                    drive_info: None,
+                    children: Vec::new(),
+                });
+                share_ids.push(sid);
+            }
+            let pid = self.push_node(NavTreeNode {
+                id: 0,
+                label: peer.host_name.clone(),
+                glyph: "\u{E977}",
+                depth: 1,
+                target: NavNodeTarget::Location(Location::Network),
+                expandable: !share_ids.is_empty(),
+                expanded: !share_ids.is_empty(),
+                children_loaded: true,
+                loading: false,
+                drive_info: None,
+                children: share_ids,
+            });
+            peer_ids.push(pid);
+        }
+        self.nodes[self.network_id].children = peer_ids;
+        self.nodes[self.network_id].expandable = !peers.is_empty();
+        self.nodes[self.network_id].children_loaded = true;
         self.hovered_vis_idx = None;
         self.hovered_chevron_vis_idx = None;
         self.rebuild_visible_list();
@@ -618,6 +674,8 @@ impl NavPaneState {
                 && node.drive_info.is_none()
             {
                 crate::ui::theme::argb_to_color_f(0xFFFF_B900)
+            } else if matches!(node.target, NavNodeTarget::Location(Location::LanShare { .. })) {
+                theme.accent
             } else {
                 theme.text_secondary
             };
