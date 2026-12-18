@@ -47,3 +47,8 @@ cargo build --release --bin rust-explorer
 # Build the self-extracting Windows installer (requires rust-explorer.exe built above)
 cargo build --release --features installer --bin rust-explorer-setup
 ```
+
+## Disclaimer
+
+Built with Google Antigravity (Gemini 4 Hydrogen).
+
