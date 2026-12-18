@@ -21,6 +21,7 @@ use windows_core::PCWSTR;
 use crate::shell::{ensure_filesystem_path, to_wide_null, StaComGuard};
 
 const THUMB_LRU_CAPACITY: usize = 512;
+const PATH_SYS_INDEX_CAPACITY: usize = 4096;
 const WORKER_THREAD_COUNT: usize = 2;
 
 /// Standardized icon and thumbnail pixel size buckets.
@@ -197,13 +198,16 @@ struct RequestKey {
     path: PathBuf,
     size: IconSizeBucket,
     icon_only: bool,
+    scope_id: Option<u64>,
 }
 
 struct WorkerRequest {
     path: PathBuf,
     size: IconSizeBucket,
     icon_only: bool,
+    is_dir: bool,
     sys_icon_index: Option<i32>,
+    scope_id: Option<u64>,
     generation: u64,
     notify_hwnd: usize,
     notify_msg: u32,
@@ -211,10 +215,43 @@ struct WorkerRequest {
 
 struct CacheInner {
     sys_icons: HashMap<(i32, IconSizeBucket), Arc<BgraImage>>,
+    path_sys_indices: LruCache<PathBuf, i32>,
     thumbnails: LruCache<(PathBuf, IconSizeBucket), Arc<BgraImage>>,
+    scope_min_gens: HashMap<u64, u64>,
     queue: VecDeque<WorkerRequest>,
     in_flight: HashSet<RequestKey>,
     shutdown: bool,
+}
+
+fn rebuild_in_flight(inner: &mut CacheInner) {
+    inner.in_flight.clear();
+    for req in &inner.queue {
+        inner.in_flight.insert(RequestKey {
+            path: req.path.clone(),
+            size: req.size,
+            icon_only: req.icon_only,
+            scope_id: req.scope_id,
+        });
+    }
+}
+
+fn is_request_cancelled(
+    inner: &CacheInner,
+    global_gen: u64,
+    scope_id: Option<u64>,
+    req_gen: u64,
+) -> bool {
+    if req_gen < global_gen {
+        return true;
+    }
+    if let Some(sid) = scope_id {
+        match inner.scope_min_gens.get(&sid) {
+            Some(&min_gen) => req_gen < min_gen,
+            None => true,
+        }
+    } else {
+        false
+    }
 }
 
 struct SharedState {
@@ -248,7 +285,9 @@ impl IconAndThumbCache {
             next_image_id: AtomicU64::new(1),
             inner: Mutex::new(CacheInner {
                 sys_icons: HashMap::new(),
+                path_sys_indices: LruCache::new(PATH_SYS_INDEX_CAPACITY),
                 thumbnails: LruCache::new(THUMB_LRU_CAPACITY),
+                scope_min_gens: HashMap::new(),
                 queue: VecDeque::new(),
                 in_flight: HashSet::new(),
                 shutdown: false,
@@ -277,17 +316,32 @@ impl IconAndThumbCache {
     pub fn bump_generation(&self) -> u64 {
         let mut guard = self.state.inner.lock().expect("icon cache mutex poisoned");
         let new_gen = self.state.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        let inner = &mut *guard;
-        inner.queue.retain(|req| req.generation >= new_gen);
-        inner.in_flight.clear();
-        for req in &inner.queue {
-            inner.in_flight.insert(RequestKey {
-                path: req.path.clone(),
-                size: req.size,
-                icon_only: req.icon_only,
-            });
-        }
+        guard.queue.retain(|req| req.generation >= new_gen);
+        rebuild_in_flight(&mut guard);
         new_gen
+    }
+
+    /// Sets the minimum valid generation for `scope_id` (tab) and cancels older queued requests
+    /// belonging only to that scope without disturbing other tabs.
+    pub fn set_scope_min_generation(&self, scope_id: u64, min_generation: u64) {
+        let mut guard = self.state.inner.lock().expect("icon cache mutex poisoned");
+        let entry = guard.scope_min_gens.entry(scope_id).or_insert(0);
+        if min_generation > *entry {
+            *entry = min_generation;
+        }
+        let effective_min = *entry;
+        guard
+            .queue
+            .retain(|req| req.scope_id != Some(scope_id) || req.generation >= effective_min);
+        rebuild_in_flight(&mut guard);
+    }
+
+    /// Drops `scope_id` (tab closed) and cancels all queued/in-flight requests for that scope.
+    pub fn drop_scope(&self, scope_id: u64) {
+        let mut guard = self.state.inner.lock().expect("icon cache mutex poisoned");
+        guard.scope_min_gens.remove(&scope_id);
+        guard.queue.retain(|req| req.scope_id != Some(scope_id));
+        rebuild_in_flight(&mut guard);
     }
 
     /// Queries the Windows shell system icon list index for `path`.
@@ -307,6 +361,17 @@ impl IconAndThumbCache {
         guard.sys_icons.get(&(sys_icon_index, size)).cloned()
     }
 
+    /// Retrieves a cached system-icon bitmap for `path` if its `sys_icon_index` has been resolved.
+    pub fn get_cached_icon_for_path(
+        &self,
+        path: &Path,
+        size: IconSizeBucket,
+    ) -> Option<Arc<BgraImage>> {
+        let mut guard = self.state.inner.lock().expect("icon cache mutex poisoned");
+        let idx = guard.path_sys_indices.get(&path.to_path_buf())?;
+        guard.sys_icons.get(&(idx, size)).cloned()
+    }
+
     pub fn get_cached_thumbnail(&self, path: &Path, size: IconSizeBucket) -> Option<Arc<BgraImage>> {
         let mut guard = self.state.inner.lock().expect("icon cache mutex poisoned");
         guard.thumbnails.get(&(path.to_path_buf(), size))
@@ -321,7 +386,41 @@ impl IconAndThumbCache {
         notify_hwnd: Option<HWND>,
         notify_msg: u32,
     ) {
-        self.enqueue_request(path, size, false, None, generation, notify_hwnd, notify_msg);
+        self.enqueue_request(
+            path,
+            size,
+            false,
+            false,
+            None,
+            None,
+            generation,
+            notify_hwnd,
+            notify_msg,
+        );
+    }
+
+    /// Enqueues a scoped non-blocking thumbnail extraction request bound to `scope_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_thumbnail_scoped(
+        &self,
+        path: &Path,
+        size: IconSizeBucket,
+        scope_id: u64,
+        generation: u64,
+        notify_hwnd: Option<HWND>,
+        notify_msg: u32,
+    ) {
+        self.enqueue_request(
+            path,
+            size,
+            false,
+            false,
+            None,
+            Some(scope_id),
+            generation,
+            notify_hwnd,
+            notify_msg,
+        );
     }
 
     /// Enqueues a non-blocking system-icon-only extraction request on the STA COM worker pool.
@@ -338,7 +437,58 @@ impl IconAndThumbCache {
             path,
             size,
             true,
+            false,
             sys_icon_index,
+            None,
+            generation,
+            notify_hwnd,
+            notify_msg,
+        );
+    }
+
+    /// Enqueues a non-blocking system-icon-only extraction request for `path` (resolving
+    /// `sys_icon_index` on the worker thread so same-type files share a single bitmap).
+    pub fn request_icon_for_path(
+        &self,
+        path: &Path,
+        size: IconSizeBucket,
+        generation: u64,
+        notify_hwnd: Option<HWND>,
+        notify_msg: u32,
+    ) {
+        self.enqueue_request(
+            path,
+            size,
+            true,
+            path.is_dir(),
+            None,
+            None,
+            generation,
+            notify_hwnd,
+            notify_msg,
+        );
+    }
+
+    /// Enqueues a scoped non-blocking system-icon-only extraction request bound to `scope_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_icon_for_path_scoped(
+        &self,
+        path: &Path,
+        is_dir: bool,
+        sys_icon_index: Option<i32>,
+        size: IconSizeBucket,
+        scope_id: u64,
+        generation: u64,
+        notify_hwnd: Option<HWND>,
+        notify_msg: u32,
+    ) {
+        self.enqueue_request(
+            path,
+            size,
+            true,
+            is_dir,
+            sys_icon_index,
+            Some(scope_id),
             generation,
             notify_hwnd,
             notify_msg,
@@ -365,7 +515,9 @@ impl IconAndThumbCache {
         path: &Path,
         size: IconSizeBucket,
         icon_only: bool,
+        is_dir: bool,
         sys_icon_index: Option<i32>,
+        scope_id: Option<u64>,
         generation: u64,
         notify_hwnd: Option<HWND>,
         notify_msg: u32,
@@ -373,7 +525,8 @@ impl IconAndThumbCache {
         if ensure_filesystem_path(path).is_err() {
             return;
         }
-        if generation < self.current_generation() {
+        let global_gen = self.current_generation();
+        if generation < global_gen {
             return;
         }
 
@@ -381,19 +534,29 @@ impl IconAndThumbCache {
             path: path.to_path_buf(),
             size,
             icon_only,
+            scope_id,
         };
 
         let mut guard = self.state.inner.lock().expect("icon cache mutex poisoned");
-        if guard.shutdown || generation < self.current_generation() {
+        if guard.shutdown {
             return;
         }
-        if !icon_only && guard.thumbnails.get(&(key.path.clone(), size)).is_some() {
+        if let Some(sid) = scope_id {
+            guard.scope_min_gens.entry(sid).or_insert(0);
+        }
+        if is_request_cancelled(&guard, self.current_generation(), scope_id, generation) {
             return;
         }
-        if let Some(idx) = sys_icon_index {
-            if icon_only && guard.sys_icons.contains_key(&(idx, size)) {
-                return;
+        if icon_only {
+            let cached_idx = sys_icon_index.or_else(|| guard.path_sys_indices.get(&key.path));
+            if let Some(idx) = cached_idx {
+                if guard.sys_icons.contains_key(&(idx, size)) {
+                    guard.path_sys_indices.insert(key.path, idx);
+                    return;
+                }
             }
+        } else if guard.thumbnails.get(&(key.path.clone(), size)).is_some() {
+            return;
         }
         if !guard.in_flight.insert(key.clone()) {
             return;
@@ -403,7 +566,9 @@ impl IconAndThumbCache {
             path: key.path,
             size,
             icon_only,
+            is_dir,
             sys_icon_index,
+            scope_id,
             generation,
             notify_hwnd: notify_hwnd.map(|h| h.0 as usize).unwrap_or(0),
             notify_msg,
@@ -431,6 +596,20 @@ impl Drop for IconAndThumbCache {
     }
 }
 
+fn post_notify(notify_hwnd: usize, notify_msg: u32, generation: u64) {
+    if notify_hwnd != 0 && notify_msg != 0 {
+        let hwnd = HWND(notify_hwnd as *mut c_void);
+        unsafe {
+            let _ = PostMessageW(
+                Some(hwnd),
+                notify_msg,
+                WPARAM(generation as usize),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
 fn worker_loop(shared: Arc<SharedState>) {
     let _com = StaComGuard::init();
 
@@ -451,20 +630,65 @@ fn worker_loop(shared: Arc<SharedState>) {
                 path: req.path.clone(),
                 size: req.size,
                 icon_only: req.icon_only,
+                scope_id: req.scope_id,
             };
             guard.in_flight.remove(&key);
+            if is_request_cancelled(
+                &guard,
+                shared.generation.load(Ordering::Acquire),
+                req.scope_id,
+                req.generation,
+            ) {
+                continue;
+            }
             req
         };
 
-        if req.generation < shared.generation.load(Ordering::Acquire) {
-            continue;
-        }
-
-        if let Some((w, h, pixels)) = extract_shell_image_bgra(&req.path, req.size, req.icon_only) {
-            if req.generation < shared.generation.load(Ordering::Acquire) {
+        let resolved_sys_idx = if req.icon_only {
+            let sys_idx = req
+                .sys_icon_index
+                .or_else(|| query_sys_icon_index_win32(&req.path, req.is_dir));
+            if let Some(idx) = sys_idx {
+                let mut guard = shared.inner.lock().expect("icon cache mutex poisoned");
+                if is_request_cancelled(
+                    &guard,
+                    shared.generation.load(Ordering::Acquire),
+                    req.scope_id,
+                    req.generation,
+                ) {
+                    continue;
+                }
+                if guard.sys_icons.contains_key(&(idx, req.size)) {
+                    guard.path_sys_indices.insert(req.path.clone(), idx);
+                    drop(guard);
+                    post_notify(req.notify_hwnd, req.notify_msg, req.generation);
+                    continue;
+                }
+            }
+            sys_idx
+        } else {
+            let mut guard = shared.inner.lock().expect("icon cache mutex poisoned");
+            if is_request_cancelled(
+                &guard,
+                shared.generation.load(Ordering::Acquire),
+                req.scope_id,
+                req.generation,
+            ) {
                 continue;
             }
+            if guard
+                .thumbnails
+                .get(&(req.path.clone(), req.size))
+                .is_some()
+            {
+                drop(guard);
+                post_notify(req.notify_hwnd, req.notify_msg, req.generation);
+                continue;
+            }
+            None
+        };
 
+        if let Some((w, h, pixels)) = extract_shell_image_bgra(&req.path, req.size, req.icon_only) {
             let id = shared.next_image_id.fetch_add(1, Ordering::Relaxed);
             let image = Arc::new(BgraImage {
                 id,
@@ -473,21 +697,23 @@ fn worker_loop(shared: Arc<SharedState>) {
                 pixels,
             });
 
-            let resolved_sys_idx = if req.icon_only {
-                req.sys_icon_index
-                    .or_else(|| query_sys_icon_index_win32(&req.path, req.path.is_dir()))
-            } else {
-                None
-            };
-
             {
                 let mut guard = shared.inner.lock().expect("icon cache mutex poisoned");
+                if is_request_cancelled(
+                    &guard,
+                    shared.generation.load(Ordering::Acquire),
+                    req.scope_id,
+                    req.generation,
+                ) {
+                    continue;
+                }
                 if req.icon_only {
                     if let Some(sys_idx) = resolved_sys_idx {
                         guard
                             .sys_icons
                             .entry((sys_idx, req.size))
                             .or_insert_with(|| Arc::clone(&image));
+                        guard.path_sys_indices.insert(req.path.clone(), sys_idx);
                     }
                 } else {
                     guard
@@ -496,17 +722,7 @@ fn worker_loop(shared: Arc<SharedState>) {
                 }
             }
 
-            if req.notify_hwnd != 0 && req.notify_msg != 0 {
-                let hwnd = HWND(req.notify_hwnd as *mut c_void);
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(hwnd),
-                        req.notify_msg,
-                        WPARAM(req.generation as usize),
-                        LPARAM(0),
-                    );
-                }
-            }
+            post_notify(req.notify_hwnd, req.notify_msg, req.generation);
         }
     }
 }
@@ -749,5 +965,78 @@ mod tests {
         );
         assert_eq!(first_gen, Some(g2));
         assert_eq!(in_flight_len, 1);
+    }
+
+    #[test]
+    fn test_scoped_generation_cancels_only_target_tab_and_drop_scope_clears() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a_path = dir.path().join("tab_a.txt");
+        let b_path = dir.path().join("tab_b.txt");
+        std::fs::write(&a_path, b"a").expect("write a");
+        std::fs::write(&b_path, b"b").expect("write b");
+
+        let cache = IconAndThumbCache::with_worker_count(0);
+        cache.request_thumbnail_scoped(&a_path, IconSizeBucket::Large48, 1, 1, None, 0);
+        cache.request_thumbnail_scoped(&b_path, IconSizeBucket::Large48, 2, 1, None, 0);
+
+        // Bumping Tab A (scope 1) cancels only Tab A's gen-1 request; Tab B remains intact.
+        cache.set_scope_min_generation(1, 2);
+        {
+            let guard = cache.state.inner.lock().expect("lock");
+            assert_eq!(guard.queue.len(), 1);
+            assert_eq!(guard.queue.front().map(|r| r.scope_id), Some(Some(2)));
+            assert_eq!(guard.in_flight.len(), 1);
+        }
+
+        // Enqueue gen-2 for Tab A, then drop_scope(1) -> only Tab B remains.
+        cache.request_thumbnail_scoped(&a_path, IconSizeBucket::Large48, 1, 2, None, 0);
+        cache.drop_scope(1);
+        {
+            let guard = cache.state.inner.lock().expect("lock");
+            assert_eq!(guard.queue.len(), 1);
+            assert_eq!(guard.queue.front().map(|r| r.scope_id), Some(Some(2)));
+            assert_eq!(guard.in_flight.len(), 1);
+        }
+    }
+
+    #[test]
+    fn test_request_icon_for_path_shares_sys_icon_across_same_type() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a_txt = dir.path().join("alpha.txt");
+        let b_txt = dir.path().join("beta.txt");
+        std::fs::write(&a_txt, b"alpha").expect("write alpha");
+        std::fs::write(&b_txt, b"beta").expect("write beta");
+
+        let cache = IconAndThumbCache::new();
+        let gen = cache.current_generation();
+        cache.request_icon_for_path(&a_txt, IconSizeBucket::Small16, gen, None, 0);
+        cache.request_icon_for_path(&b_txt, IconSizeBucket::Small16, gen, None, 0);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut img_a = None;
+        let mut img_b = None;
+        while Instant::now() < deadline {
+            if img_a.is_none() {
+                img_a = cache.get_cached_icon_for_path(&a_txt, IconSizeBucket::Small16);
+            }
+            if img_b.is_none() {
+                img_b = cache.get_cached_icon_for_path(&b_txt, IconSizeBucket::Small16);
+            }
+            if img_a.is_some() && img_b.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let ia = img_a.expect("alpha.txt icon should be cached");
+        let ib = img_b.expect("beta.txt icon should be cached");
+        assert!(
+            Arc::ptr_eq(&ia, &ib),
+            "two .txt files should share the same cached system icon bitmap"
+        );
+        assert!(
+            cache.get_cached_thumbnail(&a_txt, IconSizeBucket::Small16).is_none(),
+            "sys_icon tier must not pollute the 512-entry per-path thumbnail LRU"
+        );
     }
 }

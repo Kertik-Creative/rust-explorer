@@ -404,6 +404,11 @@ impl DetailsPaneState {
                     .as_deref()
                     .and_then(|p| icon_cache.get_cached_thumbnail(p, bucket))
                     .or_else(|| {
+                        full_path
+                            .as_deref()
+                            .and_then(|p| icon_cache.get_cached_icon_for_path(p, bucket))
+                    })
+                    .or_else(|| {
                         (icon_index >= 0)
                             .then(|| icon_cache.get_cached_icon(icon_index, bucket))
                             .flatten()

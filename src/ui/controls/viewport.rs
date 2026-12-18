@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{FILETIME, HWND, SYSTEMTIME};
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_WORD_WRAPPING_EMERGENCY_BREAK,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_EMERGENCY_BREAK,
 };
 use windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
 use windows::Win32::System::Time::FileTimeToSystemTime;
@@ -725,6 +725,23 @@ impl ViewportState {
         }
     }
 
+    pub fn uses_system_icon_only(&self) -> bool {
+        matches!(
+            self.view_mode,
+            ViewMode::Details | ViewMode::List | ViewMode::SmallIcons
+        )
+    }
+
+    pub fn empty_state_message<'a>(&self, status_error: Option<&'a str>) -> &'a str {
+        if let Some(err) = status_error.filter(|s| !s.is_empty()) {
+            err
+        } else if self.is_recycle_bin {
+            "Recycle Bin is empty."
+        } else {
+            "This folder is empty."
+        }
+    }
+
     /// Requests icons/thumbnails ONLY for the `[first_visible - page .. last_visible + page]` window.
     #[allow(clippy::too_many_arguments)]
     pub fn request_visible_thumbnails(
@@ -733,6 +750,7 @@ impl ViewportState {
         snap: &DirSnapshot,
         view_indices: &[u32],
         icon_cache: &IconAndThumbCache,
+        scope_id: u64,
         generation: u64,
         hwnd: HWND,
         notify_msg: u32,
@@ -743,14 +761,37 @@ impl ViewportState {
         };
         let bucket = self.icon_bucket_for_view(dpi);
         let prefetch = self.prefetch_range(view_indices.len());
-        let mut paths = Vec::with_capacity(prefetch.len());
+        let icon_only = self.uses_system_icon_only();
         for view_idx in prefetch {
             let entry_idx = view_indices[view_idx] as usize;
-            if let Some(full) = Self::entry_full_path(Some(dir), snap, entry_idx) {
-                paths.push(full);
+            let Some(full) = Self::entry_full_path(Some(dir), snap, entry_idx) else {
+                continue;
+            };
+            if icon_only {
+                let entry = snap.entry(entry_idx);
+                let is_dir = entry.flags.contains(EntryFlags::DIR);
+                let sys_idx = (entry.icon_index >= 0).then_some(entry.icon_index);
+                icon_cache.request_icon_for_path_scoped(
+                    &full,
+                    is_dir,
+                    sys_idx,
+                    bucket,
+                    scope_id,
+                    generation,
+                    Some(hwnd),
+                    notify_msg,
+                );
+            } else {
+                icon_cache.request_thumbnail_scoped(
+                    &full,
+                    bucket,
+                    scope_id,
+                    generation,
+                    Some(hwnd),
+                    notify_msg,
+                );
             }
         }
-        icon_cache.prefetch_window(&paths, bucket, generation, Some(hwnd), notify_msg);
     }
 
     fn display_name<'a>(&self, snap: &'a DirSnapshot, entry_idx: usize, is_dir: bool) -> &'a str {
@@ -776,6 +817,7 @@ impl ViewportState {
         icon_cache: &IconAndThumbCache,
         dpi: u32,
         window_focused: bool,
+        status_error: Option<&str>,
     ) {
         if self.rect.width <= 0.0 || self.rect.height <= 0.0 {
             return;
@@ -793,19 +835,41 @@ impl ViewportState {
         rt.push_clip(body);
 
         if view_indices.is_empty() {
-            let empty_msg = if self.is_recycle_bin {
-                "Recycle Bin is empty."
+            let empty_msg = self.empty_state_message(status_error);
+            let msg_color = if status_error.is_some_and(|s| !s.is_empty()) {
+                theme.text_primary
             } else {
-                "This folder is empty."
+                theme.text_secondary
             };
-            let msg_rect = Rect::new(body.x, body.y + 24.0, body.width, 32.0);
-            rt.draw_text(empty_msg, &graphics.text_body, msg_rect, theme.text_secondary);
+            let msg_rect = Rect::new(
+                body.x + 16.0,
+                body.y + 24.0,
+                (body.width - 32.0).max(0.0),
+                48.0,
+            );
+            if msg_rect.width > 0.0 {
+                if let Ok(layout) = graphics.create_text_layout(
+                    empty_msg,
+                    &graphics.text_body,
+                    msg_rect.width,
+                    msg_rect.height,
+                ) {
+                    unsafe {
+                        let _ = layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                        let _ = layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    }
+                    rt.draw_text_layout(msg_rect.x, msg_rect.y, &layout, msg_color);
+                } else {
+                    rt.draw_text(empty_msg, &graphics.text_body, msg_rect, msg_color);
+                }
+            }
             rt.pop_clip();
             return;
         }
 
         let bucket = self.icon_bucket_for_view(dpi);
         let vis = self.visible_range(view_indices.len());
+        let icon_only = self.uses_system_icon_only();
 
         for view_idx in vis {
             let entry_idx = view_indices[view_idx] as usize;
@@ -830,14 +894,24 @@ impl ViewportState {
             let opacity = if is_hidden { 0.55 } else { 1.0 };
             let name = self.display_name(snap, entry_idx, is_dir);
             let full_path = Self::entry_full_path(base_dir, snap, entry_idx);
-            let thumb = full_path
-                .as_deref()
-                .and_then(|p| icon_cache.get_cached_thumbnail(p, bucket))
-                .or_else(|| {
-                    (entry.icon_index >= 0)
-                        .then(|| icon_cache.get_cached_icon(entry.icon_index, bucket))
-                        .flatten()
-                });
+            let thumb = full_path.as_deref().and_then(|p| {
+                if icon_only {
+                    icon_cache.get_cached_icon_for_path(p, bucket).or_else(|| {
+                        (entry.icon_index >= 0)
+                            .then(|| icon_cache.get_cached_icon(entry.icon_index, bucket))
+                            .flatten()
+                    })
+                } else {
+                    icon_cache
+                        .get_cached_thumbnail(p, bucket)
+                        .or_else(|| icon_cache.get_cached_icon_for_path(p, bucket))
+                        .or_else(|| {
+                            (entry.icon_index >= 0)
+                                .then(|| icon_cache.get_cached_icon(entry.icon_index, bucket))
+                                .flatten()
+                        })
+                }
+            });
 
             match self.view_mode {
                 ViewMode::Details => {
@@ -1293,5 +1367,21 @@ mod tests {
         assert!(vp.navigate_key(VK_END.0, false, false, 50, &mut sel));
         assert_eq!(sel, HashSet::from([49]));
         assert!(vp.scroll_offset > 0.0);
+    }
+
+    #[test]
+    fn test_viewport_status_error_banner_message() {
+        let mut vp = ViewportState::new();
+        assert_eq!(vp.empty_state_message(None), "This folder is empty.");
+        assert_eq!(
+            vp.empty_state_message(Some("Access to the specified path was denied.")),
+            "Access to the specified path was denied."
+        );
+        vp.is_recycle_bin = true;
+        assert_eq!(vp.empty_state_message(None), "Recycle Bin is empty.");
+        assert_eq!(
+            vp.empty_state_message(Some("Custom error")),
+            "Custom error"
+        );
     }
 }

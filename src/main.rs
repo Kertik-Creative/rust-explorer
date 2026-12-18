@@ -49,7 +49,8 @@ use rust_explorer::shell::ops::{
     shell_open_network, shell_open_path,
 };
 use rust_explorer::shell::recycle_bin::{
-    empty_recycle_bin, enumerate_recycle_bin, restore_recycle_items, RecycleItem,
+    delete_recycle_items, empty_recycle_bin, enumerate_recycle_bin, restore_recycle_items,
+    RecycleItem,
 };
 use rust_explorer::ui::controls::command_bar::{CommandBarState, CommandId};
 use rust_explorer::ui::controls::details_pane::DetailsPaneState;
@@ -477,6 +478,11 @@ enum FileOpCmd {
         tab_id: u64,
         items: Vec<RecycleItem>,
     },
+    DeleteRecycle {
+        hwnd: HWND,
+        tab_id: u64,
+        items: Vec<RecycleItem>,
+    },
     EmptyRecycle {
         hwnd: HWND,
         tab_id: u64,
@@ -862,6 +868,7 @@ impl WindowModel {
             return;
         }
         self.last_prefetch_key = Some(key);
+        let tab_id = self.tab_extras[idx].tab_id;
         let generation = self.tab_bar.tabs[idx].generation;
         let cache = Arc::clone(&self.shared.borrow().icon_cache);
         let tab = &self.tab_bar.tabs[idx];
@@ -870,6 +877,7 @@ impl WindowModel {
             &tab.snapshot,
             &tab.view_indices,
             &cache,
+            tab_id,
             generation,
             self.hwnd,
             WM_APP_THUMB_READY,
@@ -965,6 +973,10 @@ impl WindowModel {
         let loc = self.tab_bar.tabs[tab_idx].location.clone();
         self.tab_bar.tabs[tab_idx].cancel_background_work();
         let gen = self.tab_bar.tabs[tab_idx].next_generation();
+        self.shared
+            .borrow()
+            .icon_cache
+            .set_scope_min_generation(tab_id, gen);
         self.tab_extras[tab_idx].status_error = None;
 
         match loc {
@@ -1139,7 +1151,11 @@ impl WindowModel {
             return;
         }
         if self.tab_bar.close_tab(idx) {
-            self.tab_extras.remove(idx);
+            let closed_extra = self.tab_extras.remove(idx);
+            self.shared
+                .borrow()
+                .icon_cache
+                .drop_scope(closed_extra.tab_id);
             self.tab_bar.compute_layout(self.layout.tab_strip);
             self.sync_ui_from_active_tab();
             self.invalidate();
@@ -1326,6 +1342,11 @@ impl WindowModel {
                 self.tab_extras[tab_idx].loading = true;
                 let gen = self.tab_bar.tabs[tab_idx].next_generation();
                 let tab_id = self.tab_extras[tab_idx].tab_id;
+                self.last_prefetch_key = None;
+                self.shared
+                    .borrow()
+                    .icon_cache
+                    .set_scope_min_generation(tab_id, gen);
                 let parsed = parse_search_query(&trimmed);
                 let cancel = Arc::new(AtomicBool::new(false));
                 let mailbox = Arc::clone(&self.shared.borrow().mailbox);
@@ -1655,7 +1676,18 @@ impl WindowModel {
 
     fn trigger_delete(&mut self, permanent: bool) {
         if matches!(self.active_tab().location, Location::RecycleBin) {
-            // In Recycle Bin, Delete offers Empty or Restore via context menu; only permanent empty
+            let items = self.selected_recycle_items();
+            if !items.is_empty() {
+                let tab_id = self.active_extra().tab_id;
+                self.shared.borrow().push_cmd(
+                    ControllerCmd::ExecuteFileOp(FileOpCmd::DeleteRecycle {
+                        hwnd: self.hwnd,
+                        tab_id,
+                        items,
+                    }),
+                    Some(self.hwnd),
+                );
+            }
             return;
         }
         let paths = self.selected_filesystem_paths();
@@ -2378,6 +2410,7 @@ impl WindowEventHandler for ExplorerWindowHandler {
                 _ => None,
             };
             let idx = m.tab_bar.active_idx;
+            let status_error = m.tab_extras[idx].status_error.clone();
             let ModelParts {
                 tab_bar,
                 viewport,
@@ -2398,6 +2431,7 @@ impl WindowEventHandler for ExplorerWindowHandler {
                 &icon_cache,
                 dpi,
                 focused,
+                status_error.as_deref(),
             );
             if layout.details_pane.width > 0.0 {
                 details_pane.render(
@@ -3180,6 +3214,7 @@ impl WindowEventHandler for ExplorerWindowHandler {
                 if let Some(tab_idx) = m.tab_extras.iter().position(|e| e.watch_token == token) {
                     if let Location::Path(path) = m.tab_bar.tabs[tab_idx].location.clone() {
                         if !path.is_dir() {
+                            m.tab_bar.tabs[tab_idx].watcher = None;
                             let fallback = resolve_fallback_location(&path);
                             m.tab_bar.tabs[tab_idx].navigate_to(fallback);
                             m.apply_folder_prefs_for_location(tab_idx);
@@ -3248,6 +3283,10 @@ impl WindowEventHandler for ExplorerWindowHandler {
             }
             for tab in &mut m.tab_bar.tabs {
                 tab.cancel_background_work();
+            }
+            let cache = Arc::clone(&m.shared.borrow().icon_cache);
+            for extra in &m.tab_extras {
+                cache.drop_scope(extra.tab_id);
             }
             unsafe {
                 let _ = RemoveClipboardFormatListener(hwnd);
@@ -3821,7 +3860,11 @@ impl AppController {
                             }
                         }
                     }
-                    Err(ScanError::NotFound) => {
+                    Err(err)
+                        if matches!(err, ScanError::NotFound)
+                            || (matches!(err, ScanError::AccessDenied) && !scan.path.is_dir()) =>
+                    {
+                        m.tab_bar.tabs[tab_idx].watcher = None;
                         let fallback = resolve_fallback_location(&scan.path);
                         m.tab_bar.tabs[tab_idx].navigate_to(fallback);
                         m.apply_folder_prefs_for_location(tab_idx);
@@ -4290,6 +4333,18 @@ impl AppController {
                     }
                 }
             }
+            FileOpCmd::DeleteRecycle {
+                hwnd,
+                tab_id,
+                items,
+            } => {
+                let refs: Vec<&RecycleItem> = items.iter().collect();
+                if delete_recycle_items(hwnd, &refs).is_ok() {
+                    if let Some((model_rc, tab_idx)) = self.find_window_and_tab(tab_id) {
+                        model_rc.borrow_mut().start_load_for_tab(tab_idx, false);
+                    }
+                }
+            }
             FileOpCmd::EmptyRecycle { hwnd, tab_id } => {
                 if empty_recycle_bin(hwnd).is_ok() {
                     if let Some((model_rc, tab_idx)) = self.find_window_and_tab(tab_id) {
@@ -4696,6 +4751,142 @@ mod tests {
         // Fast clipboard check API compiles and updates cached can_paste on WM_CLIPBOARDUPDATE
         let _ = rust_explorer::shell::clipboard::has_clipboard_paths();
         let _ = handler.on_app_message(hwnd, WM_CLIPBOARDUPDATE_MSG, WPARAM(0), LPARAM(0));
+
+        ctrl.remove_and_destroy_window(hwnd);
+    }
+
+    #[test]
+    fn test_deleted_active_dir_access_denied_falls_back_and_drops_watcher() {
+        let _ole = OleGuard::init().expect("OLE init");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let parent = tmp.path().join("parent");
+        let sub = parent.join("sub");
+        std::fs::create_dir_all(&sub).expect("create sub");
+
+        let mut ctrl = AppController::new(false).expect("AppController::new");
+        let hwnd = ctrl
+            .open_window(Location::Path(sub.clone()), false, None)
+            .expect("open window");
+
+        let (tab_id, gen, old_token) = {
+            let win = &ctrl.windows[&hwnd_key(hwnd)];
+            let m = win.model.borrow();
+            assert!(
+                m.tab_bar.tabs[0].watcher.is_some(),
+                "watcher should be active on opened directory"
+            );
+            (
+                m.tab_extras[0].tab_id,
+                m.tab_bar.tabs[0].generation,
+                m.tab_extras[0].watch_token,
+            )
+        };
+
+        // Delete `sub` externally; while watcher handle was open, Windows may report
+        // AccessDenied (delete-pending) on scan or NotFound once unlinked.
+        std::fs::remove_dir(&sub).expect("remove sub");
+
+        ctrl.shared.borrow().mailbox.lock().unwrap().scans.push_back(ScanCompletion {
+            tab_id,
+            generation: gen,
+            path: sub.clone(),
+            result: Err(ScanError::AccessDenied),
+        });
+        ctrl.process_pending_commands();
+
+        {
+            let win = &ctrl.windows[&hwnd_key(hwnd)];
+            let m = win.model.borrow();
+            assert_eq!(
+                m.tab_bar.tabs[0].location,
+                Location::Path(parent.clone()),
+                "AccessDenied on a deleted directory must fall back to nearest existing ancestor"
+            );
+            assert_ne!(
+                m.tab_extras[0].watch_token, old_token,
+                "watcher must be replaced/dropped on fallback"
+            );
+        }
+
+        // Now verify falling back all the way to ThisPc leaves watcher == None.
+        let missing_root_sub = PathBuf::from(r"Q:\rust_explorer_missing_drive_xyz\sub");
+        if !Path::new(r"Q:\").exists() {
+            let next_gen = {
+                let win = &ctrl.windows[&hwnd_key(hwnd)];
+                let mut m = win.model.borrow_mut();
+                m.tab_bar.tabs[0].location = Location::Path(missing_root_sub.clone());
+                m.tab_bar.tabs[0].generation
+            };
+            ctrl.shared.borrow().mailbox.lock().unwrap().scans.push_back(ScanCompletion {
+                tab_id,
+                generation: next_gen,
+                path: missing_root_sub,
+                result: Err(ScanError::NotFound),
+            });
+            ctrl.process_pending_commands();
+            let win = &ctrl.windows[&hwnd_key(hwnd)];
+            let m = win.model.borrow();
+            assert_eq!(m.tab_bar.tabs[0].location, Location::ThisPc);
+            assert!(
+                m.tab_bar.tabs[0].watcher.is_none(),
+                "falling back to ThisPc must leave tab.watcher as None"
+            );
+        }
+
+        ctrl.remove_and_destroy_window(hwnd);
+    }
+
+    #[test]
+    fn test_recycle_bin_trigger_delete_queues_command() {
+        let _ole = OleGuard::init().expect("OLE init");
+        let mut ctrl = AppController::new(false).expect("AppController::new");
+        let hwnd = ctrl
+            .open_window(Location::RecycleBin, false, None)
+            .expect("open window");
+
+        {
+            let win = &ctrl.windows[&hwnd_key(hwnd)];
+            let mut m = win.model.borrow_mut();
+            m.tab_extras[0].recycle_items.push(RecycleItem {
+                name: "deleted.txt".to_string(),
+                original_location: r"C:\Temp\deleted.txt".to_string(),
+                date_deleted_ft: 100,
+                size: 12,
+                is_dir: false,
+                pidl_bytes: vec![2, 0, 0, 0],
+            });
+            m.tab_bar.tabs[0].snapshot.push_entry(
+                "deleted.txt",
+                r"C:\Temp\deleted.txt",
+                12,
+                100,
+                0,
+                0,
+                -1,
+                EntryFlags::NONE,
+            );
+            m.rebuild_tab_view_indices(0);
+            m.tab_bar.tabs[0].selection.insert(0);
+            m.sync_ui_from_active_tab();
+            assert!(m.command_bar.is_enabled(CommandId::Delete));
+
+            m.shared.borrow().pending_cmds.borrow_mut().clear();
+            m.trigger_delete(false);
+        }
+
+        let shared = ctrl.shared.borrow();
+        let cmds = shared.pending_cmds.borrow();
+        assert_eq!(
+            cmds.len(),
+            1,
+            "trigger_delete in Recycle Bin with selection must queue a DeleteRecycle command"
+        );
+        assert!(matches!(
+            cmds.front(),
+            Some(ControllerCmd::ExecuteFileOp(FileOpCmd::DeleteRecycle { items, .. })) if items.len() == 1
+        ));
+        drop(cmds);
+        drop(shared);
 
         ctrl.remove_and_destroy_window(hwnd);
     }

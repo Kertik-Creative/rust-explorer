@@ -152,6 +152,7 @@ fn run_watcher_loop(
 
     let mut pending_change = false;
     let mut deadline: Option<Instant> = None;
+    let mut exited_on_error = false;
 
     loop {
         if abort_flag.load(Ordering::Acquire) {
@@ -159,6 +160,7 @@ fn run_watcher_loop(
         }
 
         if !io.in_flight && issue_watch(dir_handle, io_event, &mut io, &mut buffer).is_err() {
+            exited_on_error = true;
             break;
         }
 
@@ -191,6 +193,7 @@ fn run_watcher_loop(
                 Err(e) => WIN32_ERROR::from_error(&e) == Some(ERROR_NOTIFY_ENUM_DIR),
             };
             if !changed {
+                exited_on_error = true;
                 break;
             }
             if debounce.is_zero() {
@@ -206,8 +209,13 @@ fn run_watcher_loop(
                 on_change();
             }
         } else {
+            exited_on_error = true;
             break;
         }
+    }
+
+    if exited_on_error && !abort_flag.load(Ordering::Acquire) {
+        on_change();
     }
 }
 
@@ -356,5 +364,38 @@ mod tests {
             drop_elapsed < Duration::from_millis(500),
             "DirWatcher::drop took too long: {drop_elapsed:?}"
         );
+    }
+
+    #[test]
+    fn test_watcher_invokes_on_change_when_watched_dir_deleted() {
+        let parent = tempfile::tempdir().expect("create parent tempdir");
+        let watched = parent.path().join("watched_sub");
+        std::fs::create_dir(&watched).expect("create watched subdir");
+
+        let count = Arc::new(AtomicUsize::new(0));
+        let count_cb = Arc::clone(&count);
+
+        let watcher = DirWatcher::start(
+            watched.clone(),
+            120,
+            Box::new(move || {
+                count_cb.fetch_add(1, Ordering::SeqCst);
+            }),
+        )
+        .expect("DirWatcher::start should succeed");
+
+        std::fs::remove_dir(&watched).expect("delete watched directory");
+
+        let wait_start = Instant::now();
+        while count.load(Ordering::SeqCst) == 0 && wait_start.elapsed() < Duration::from_millis(1500)
+        {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        assert!(
+            count.load(Ordering::SeqCst) >= 1,
+            "DirWatcher must invoke on_change when the watched directory is deleted"
+        );
+        drop(watcher);
     }
 }

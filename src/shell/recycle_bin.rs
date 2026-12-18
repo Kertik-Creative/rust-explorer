@@ -184,9 +184,13 @@ pub fn enumerate_recycle_bin() -> Vec<RecycleItem> {
     items
 }
 
-/// Restores selected [`RecycleItem`] entries back to their original locations using the
-/// Recycle Bin shell `"undelete"` context-menu verb.
-pub fn restore_recycle_items(hwnd: HWND, items: &[&RecycleItem]) -> Result<(), String> {
+fn invoke_recycle_verb(
+    hwnd: HWND,
+    items: &[&RecycleItem],
+    verb_ansi: PCSTR,
+    verb_wide: PCWSTR,
+    verb_label: &str,
+) -> Result<(), String> {
     if items.is_empty() {
         return Ok(());
     }
@@ -233,14 +237,38 @@ pub fn restore_recycle_items(hwnd: HWND, items: &[&RecycleItem]) -> Result<(), S
         cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
         fMask: SEE_MASK_UNICODE,
         hwnd,
-        lpVerb: PCSTR(s!("undelete").as_ptr()),
-        lpVerbW: PCWSTR(w!("undelete").as_ptr()),
+        lpVerb: verb_ansi,
+        lpVerbW: verb_wide,
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
 
     unsafe { cm.InvokeCommand(&info as *const CMINVOKECOMMANDINFOEX as *const CMINVOKECOMMANDINFO) }
-        .map_err(|e| format!("Recycle Bin restore ('undelete') failed: {e}"))
+        .map_err(|e| format!("Recycle Bin {verb_label} failed: {e}"))
+}
+
+/// Restores selected [`RecycleItem`] entries back to their original locations using the
+/// Recycle Bin shell `"undelete"` context-menu verb.
+pub fn restore_recycle_items(hwnd: HWND, items: &[&RecycleItem]) -> Result<(), String> {
+    invoke_recycle_verb(
+        hwnd,
+        items,
+        PCSTR(s!("undelete").as_ptr()),
+        PCWSTR(w!("undelete").as_ptr()),
+        "restore ('undelete')",
+    )
+}
+
+/// Permanently deletes selected [`RecycleItem`] entries from the Windows Recycle Bin using the
+/// shell `"delete"` context-menu verb.
+pub fn delete_recycle_items(hwnd: HWND, items: &[&RecycleItem]) -> Result<(), String> {
+    invoke_recycle_verb(
+        hwnd,
+        items,
+        PCSTR(s!("delete").as_ptr()),
+        PCWSTR(w!("delete").as_ptr()),
+        "delete ('delete')",
+    )
 }
 
 /// Empties the Windows Recycle Bin using `SHEmptyRecycleBinW`.
@@ -269,5 +297,23 @@ mod tests {
         for item in &items {
             assert!(!item.pidl_bytes.is_empty());
         }
+    }
+
+    #[test]
+    fn test_invoke_recycle_verb_and_delete_empty_items_guard() {
+        assert!(restore_recycle_items(HWND::default(), &[]).is_ok());
+        assert!(delete_recycle_items(HWND::default(), &[]).is_ok());
+
+        let invalid_item = RecycleItem {
+            name: "empty_pidl.txt".to_string(),
+            original_location: r"C:\Temp\empty_pidl.txt".to_string(),
+            date_deleted_ft: 0,
+            size: 0,
+            is_dir: false,
+            pidl_bytes: Vec::new(),
+        };
+        let err = delete_recycle_items(HWND::default(), &[&invalid_item])
+            .expect_err("empty PIDL must return Err");
+        assert!(err.contains("empty PIDL"));
     }
 }

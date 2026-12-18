@@ -1,5 +1,4 @@
 use std::collections::VecDeque;
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -382,10 +381,7 @@ struct SearchQueueState {
 }
 
 fn encode_search_pattern(dir: &Path) -> Vec<u16> {
-    let pattern = dir.join("*");
-    let mut wide: Vec<u16> = pattern.as_os_str().encode_wide().collect();
-    wide.push(0);
-    wide
+    crate::core::scanner::to_win32_long_path(&dir.join("*"))
 }
 
 fn send_with_cancel(
@@ -799,5 +795,19 @@ mod tests {
             stale_received.lock().unwrap().is_empty(),
             "cancelled search must not emit batches"
         );
+    }
+
+    #[test]
+    fn test_encode_search_pattern_applies_long_path_prefix() {
+        let deep = "a".repeat(270);
+        let long_dir = PathBuf::from(format!(r"C:\{deep}"));
+        let wide = encode_search_pattern(&long_dir);
+        assert_eq!(wide.last(), Some(&0), "pattern must be NUL-terminated");
+        let s = String::from_utf16_lossy(&wide[..wide.len() - 1]);
+        assert!(
+            s.starts_with(r"\\?\"),
+            "long search pattern must use \\\\?\\ prefix, got: {s}"
+        );
+        assert!(s.ends_with(r"\*"), "search pattern must end with \\*, got: {s}");
     }
 }
