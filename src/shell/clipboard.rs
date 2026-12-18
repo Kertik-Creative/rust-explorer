@@ -376,6 +376,12 @@ pub fn flush_clipboard() -> Result<(), String> {
     unsafe { OleFlushClipboard() }.map_err(|e| format!("OleFlushClipboard failed: {e}"))
 }
 
+/// Clears the OLE clipboard (`OleSetClipboard(None)`).
+pub fn clear_clipboard() -> Result<(), String> {
+    let _com = crate::shell::StaComGuard::init()?;
+    unsafe { OleSetClipboard(None) }.map_err(|e| format!("OleSetClipboard(None) failed: {e}"))
+}
+
 /// Reads `CF_HDROP` file paths and `CFSTR_PREFERREDDROPEFFECT` (`Copy` vs `Move`) from the OLE clipboard.
 pub fn read_paths_from_clipboard() -> Option<(Vec<PathBuf>, ClipboardEffect)> {
     let data_obj = unsafe { OleGetClipboard() }.ok()?;

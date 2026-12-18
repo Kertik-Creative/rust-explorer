@@ -3,25 +3,30 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, RPC_E_CHANGED_MODE, WPARAM};
+use windows::core::w;
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT,
+    RPC_E_CHANGED_MODE, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, RemoveClipboardFormatListener,
 };
 use windows::Win32::System::Ole::{OleFlushClipboard, OleInitialize, OleUninitialize};
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_APPS, VK_BACK, VK_CONTROL,
     VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F10, VK_F2, VK_F5, VK_HOME, VK_LEFT, VK_MENU,
     VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetWindowRect,
+    DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetWindowRect, IsWindow,
     LoadCursorW as LoadWinCursorW, PostMessageW, PostQuitMessage, SetCursor, SetForegroundWindow,
     SetWindowPos, TranslateMessage, HTCLIENT, IDC_SIZEWE, MSG, SWP_NOACTIVATE, SWP_NOSIZE,
     SWP_NOZORDER, WM_ACTIVATE, WM_APP, WM_COMMAND, WM_CTLCOLOREDIT, WM_SETCURSOR,
@@ -38,7 +43,8 @@ use rust_explorer::core::snapshot::{
 use rust_explorer::core::sort::{build_view_indices, find_typeahead_index};
 use rust_explorer::core::watcher::DirWatcher;
 use rust_explorer::shell::clipboard::{
-    copy_paths_to_clipboard, has_clipboard_paths, read_paths_from_clipboard, ClipboardEffect,
+    clear_clipboard, copy_paths_to_clipboard, has_clipboard_paths, read_paths_from_clipboard,
+    ClipboardEffect,
 };
 use rust_explorer::shell::context_menu::ContextMenuHost;
 use rust_explorer::shell::dnd::{register_drop_target, revoke_drop_target, start_drag_drop};
@@ -52,6 +58,7 @@ use rust_explorer::shell::recycle_bin::{
     delete_recycle_items, empty_recycle_bin, enumerate_recycle_bin, restore_recycle_items,
     RecycleItem,
 };
+use rust_explorer::shell::StaComGuard;
 use rust_explorer::ui::controls::command_bar::{CommandBarState, CommandId};
 use rust_explorer::ui::controls::details_pane::DetailsPaneState;
 use rust_explorer::ui::controls::home_view::{HomeViewHit, HomeViewState};
@@ -215,6 +222,14 @@ fn expand_env_vars(input: &str) -> String {
     out
 }
 
+fn is_unc_path(p: &Path) -> bool {
+    matches!(
+        p.components().next(),
+        Some(Component::Prefix(pre))
+            if matches!(pre.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
+    )
+}
+
 /// Parses an optional startup CLI argument into a filesystem path to open.
 pub fn parse_startup_path_arg(arg: Option<&OsStr>) -> Option<PathBuf> {
     let raw = arg?;
@@ -227,6 +242,9 @@ pub fn parse_startup_path_arg(arg: Option<&OsStr>) -> Option<PathBuf> {
         return None;
     }
     let p = PathBuf::from(trimmed);
+    if is_unc_path(&p) {
+        return Some(p);
+    }
     if p.is_file() {
         p.parent().map(Path::to_path_buf).or(Some(p))
     } else {
@@ -302,6 +320,8 @@ struct TabExtra {
     status_error: Option<String>,
     pending_select_names: Option<HashSet<String>>,
     pending_scroll: Option<f32>,
+    pending_rename_after_scan: Option<String>,
+    selection_version: u64,
 }
 
 impl TabExtra {
@@ -314,6 +334,8 @@ impl TabExtra {
             status_error: None,
             pending_select_names: None,
             pending_scroll: None,
+            pending_rename_after_scan: None,
+            selection_version: tab_id << 32,
         }
     }
 }
@@ -331,6 +353,7 @@ struct ScanCompletion {
     tab_id: u64,
     generation: u64,
     path: PathBuf,
+    path_still_exists: bool,
     result: Result<DirSnapshot, ScanError>,
 }
 
@@ -368,6 +391,16 @@ struct DropFilesEvent {
     effect: u32,
 }
 
+struct FileOpCompletion {
+    tab_id: u64,
+    select_name: Option<String>,
+    start_rename: bool,
+    clear_clipboard: bool,
+    preserve_scroll: bool,
+    clear_selection: bool,
+    error: Option<String>,
+}
+
 #[derive(Default)]
 struct AsyncMailbox {
     scans: VecDeque<ScanCompletion>,
@@ -378,6 +411,7 @@ struct AsyncMailbox {
     drives: VecDeque<Vec<DriveInfo>>,
     ipc_opens: VecDeque<Option<PathBuf>>,
     drops: VecDeque<DropFilesEvent>,
+    file_ops: VecDeque<FileOpCompletion>,
 }
 
 enum PopupKind {
@@ -439,6 +473,7 @@ enum ControllerCmd {
         title: String,
     },
     ExecuteFileOp(FileOpCmd),
+    NewWindow(Location),
     RefreshDrives,
     SaveConfig,
 }
@@ -451,10 +486,12 @@ enum FileOpCmd {
     },
     Paste {
         hwnd: HWND,
+        tab_id: u64,
         dest_dir: PathBuf,
     },
     Delete {
         hwnd: HWND,
+        tab_id: u64,
         paths: Vec<PathBuf>,
         permanent: bool,
     },
@@ -502,6 +539,8 @@ enum FileOpCmd {
     },
 }
 
+type TabRouteMap = Mutex<HashMap<u64, (isize, Arc<AtomicBool>)>>;
+
 struct SharedAppContext {
     graphics: Rc<SharedGraphics>,
     icon_cache: Arc<IconAndThumbCache>,
@@ -513,6 +552,7 @@ struct SharedAppContext {
     pending_cmds: Rc<RefCell<VecDeque<ControllerCmd>>>,
     mailbox: Arc<Mutex<AsyncMailbox>>,
     active_hwnd: Arc<AtomicUsize>,
+    tab_routes: Arc<TabRouteMap>,
 }
 
 impl SharedAppContext {
@@ -526,6 +566,53 @@ impl SharedAppContext {
         let tok = self.next_watch_token;
         self.next_watch_token = self.next_watch_token.wrapping_add(1);
         tok
+    }
+
+    fn register_tab_route(&self, tab_id: u64, hwnd: HWND, alive: &Arc<AtomicBool>) {
+        if let Ok(mut routes) = self.tab_routes.lock() {
+            routes.insert(tab_id, (hwnd.0 as isize, Arc::clone(alive)));
+        }
+    }
+
+    fn unregister_tab_route(&self, tab_id: u64) {
+        if let Ok(mut routes) = self.tab_routes.lock() {
+            routes.remove(&tab_id);
+        }
+    }
+
+    fn unregister_tab_route_if_hwnd(&self, tab_id: u64, hwnd: HWND) {
+        if let Ok(mut routes) = self.tab_routes.lock() {
+            let expected = hwnd.0 as isize;
+            if routes.get(&tab_id).is_some_and(|(raw, _)| *raw == expected) {
+                routes.remove(&tab_id);
+            }
+        }
+    }
+
+    fn wake_tab(tab_routes: &TabRouteMap, tab_id: u64, msg: u32, wparam: WPARAM) {
+        let target = tab_routes.lock().ok().and_then(|routes| {
+            let (raw, alive) = routes.get(&tab_id)?;
+            if *raw != 0 && alive.load(Ordering::Acquire) {
+                Some(*raw)
+            } else {
+                None
+            }
+        });
+        if let Some(raw) = target {
+            let hwnd = HWND(raw as *mut std::ffi::c_void);
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), msg, wparam, LPARAM(0));
+            }
+        }
+    }
+
+    fn wake_window_if_alive(hwnd_raw: usize, alive: &AtomicBool, msg: u32, wparam: WPARAM) {
+        if hwnd_raw != 0 && alive.load(Ordering::Acquire) {
+            let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), msg, wparam, LPARAM(0));
+            }
+        }
     }
 
     fn push_cmd(&self, cmd: ControllerCmd, wake_hwnd: Option<HWND>) {
@@ -545,6 +632,7 @@ impl SharedAppContext {
 
 struct WindowModel {
     hwnd: HWND,
+    alive: Arc<AtomicBool>,
     shared: Rc<RefCell<SharedAppContext>>,
     tab_bar: TabBarState,
     tab_extras: Vec<TabExtra>,
@@ -569,7 +657,6 @@ struct WindowModel {
     dragging_tab: bool,
     hover_cursor_resize: bool,
     pending_item_drag: Option<PendingItemDrag>,
-    pending_rename_after_scan: Option<(u64, String)>,
     renaming_item_name: Option<String>,
     can_paste: bool,
     typeahead_buf: String,
@@ -601,6 +688,11 @@ impl WindowModel {
             )
         };
 
+        let alive = Arc::new(AtomicBool::new(true));
+        shared
+            .borrow()
+            .register_tab_route(initial_extra.tab_id, hwnd, &alive);
+
         let mut tab_bar = TabBarState::new(initial_tab.location.clone());
         tab_bar.tabs[0] = initial_tab;
         let mut viewport = ViewportState::new();
@@ -608,6 +700,7 @@ impl WindowModel {
 
         let mut model = Self {
             hwnd,
+            alive,
             shared,
             tab_bar,
             tab_extras: vec![initial_extra],
@@ -632,7 +725,6 @@ impl WindowModel {
             dragging_tab: false,
             hover_cursor_resize: false,
             pending_item_drag: None,
-            pending_rename_after_scan: None,
             renaming_item_name: None,
             can_paste: has_clipboard_paths(),
             typeahead_buf: String::new(),
@@ -643,6 +735,12 @@ impl WindowModel {
         model.recompute_all_layouts();
         model.sync_ui_from_active_tab();
         model
+    }
+
+    fn bump_tab_selection_version(&mut self, tab_idx: usize) {
+        if let Some(extra) = self.tab_extras.get_mut(tab_idx) {
+            extra.selection_version = extra.selection_version.wrapping_add(1);
+        }
     }
 
     fn active_tab(&self) -> &TabState {
@@ -986,6 +1084,7 @@ impl WindowModel {
                 self.tab_bar.tabs[tab_idx].selection.clear();
                 self.tab_extras[tab_idx].recycle_items.clear();
                 self.tab_extras[tab_idx].loading = false;
+                self.bump_tab_selection_version(tab_idx);
                 if tab_idx == self.tab_bar.active_idx {
                     self.home_view.selected = None;
                     self.home_view.scroll_offset = 0.0;
@@ -997,8 +1096,10 @@ impl WindowModel {
                 if tab_idx == self.tab_bar.active_idx {
                     self.sync_ui_from_active_tab();
                 }
-                let mailbox = Arc::clone(&self.shared.borrow().mailbox);
-                let hwnd_raw = hwnd_key(self.hwnd);
+                let (mailbox, tab_routes) = {
+                    let s = self.shared.borrow();
+                    (Arc::clone(&s.mailbox), Arc::clone(&s.tab_routes))
+                };
                 let _ = std::thread::Builder::new()
                     .name("recycle-enum".to_string())
                     .spawn(move || {
@@ -1010,10 +1111,12 @@ impl WindowModel {
                                 items,
                             });
                         }
-                        let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
-                        unsafe {
-                            let _ = PostMessageW(Some(hwnd), WM_APP_DRAIN_CMDS, WPARAM(0), LPARAM(0));
-                        }
+                        SharedAppContext::wake_tab(
+                            &tab_routes,
+                            tab_id,
+                            WM_APP_DRAIN_CMDS,
+                            WPARAM(0),
+                        );
                     });
             }
             Location::Path(path) => {
@@ -1023,24 +1126,30 @@ impl WindowModel {
                 if tab_idx == self.tab_bar.active_idx {
                     self.sync_ui_from_active_tab();
                 }
-                let mailbox = Arc::clone(&self.shared.borrow().mailbox);
-                let hwnd_raw = hwnd_key(self.hwnd);
+                let (mailbox, tab_routes) = {
+                    let s = self.shared.borrow();
+                    (Arc::clone(&s.mailbox), Arc::clone(&s.tab_routes))
+                };
                 let _ = std::thread::Builder::new()
                     .name("dir-scan".to_string())
                     .spawn(move || {
                         let result = scan_directory(&path, None);
+                        let path_still_exists = if result.is_err() { path.is_dir() } else { true };
                         if let Ok(mut mb) = mailbox.lock() {
                             mb.scans.push_back(ScanCompletion {
                                 tab_id,
                                 generation: gen,
                                 path,
+                                path_still_exists,
                                 result,
                             });
                         }
-                        let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
-                        unsafe {
-                            let _ = PostMessageW(Some(hwnd), WM_APP_DRAIN_CMDS, WPARAM(0), LPARAM(0));
-                        }
+                        SharedAppContext::wake_tab(
+                            &tab_routes,
+                            tab_id,
+                            WM_APP_DRAIN_CMDS,
+                            WPARAM(0),
+                        );
                     });
             }
         }
@@ -1049,20 +1158,18 @@ impl WindowModel {
     fn start_watcher_for_tab(&mut self, tab_idx: usize, path: &Path) {
         let token = self.shared.borrow_mut().alloc_watch_token();
         self.tab_extras[tab_idx].watch_token = token;
-        let hwnd_raw = hwnd_key(self.hwnd);
+        let tab_id = self.tab_extras[tab_idx].tab_id;
+        let tab_routes = Arc::clone(&self.shared.borrow().tab_routes);
         let watcher = DirWatcher::start(
             path.to_path_buf(),
             120,
             Box::new(move || {
-                let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(hwnd),
-                        WM_APP_DIR_CHANGED,
-                        WPARAM(token as usize),
-                        LPARAM(0),
-                    );
-                }
+                SharedAppContext::wake_tab(
+                    &tab_routes,
+                    tab_id,
+                    WM_APP_DIR_CHANGED,
+                    WPARAM(token as usize),
+                );
             }),
         )
         .ok();
@@ -1134,6 +1241,9 @@ impl WindowModel {
         self.save_active_scroll();
         self.close_inline_edit();
         let tab_id = self.shared.borrow_mut().alloc_tab_id();
+        self.shared
+            .borrow()
+            .register_tab_route(tab_id, self.hwnd, &self.alive);
         let idx = self.tab_bar.add_tab(location);
         self.tab_extras.push(TabExtra::new(tab_id));
         self.apply_folder_prefs_for_location(idx);
@@ -1152,10 +1262,10 @@ impl WindowModel {
         }
         if self.tab_bar.close_tab(idx) {
             let closed_extra = self.tab_extras.remove(idx);
-            self.shared
-                .borrow()
-                .icon_cache
-                .drop_scope(closed_extra.tab_id);
+            let s = self.shared.borrow();
+            s.unregister_tab_route(closed_extra.tab_id);
+            s.icon_cache.drop_scope(closed_extra.tab_id);
+            drop(s);
             self.tab_bar.compute_layout(self.layout.tab_strip);
             self.sync_ui_from_active_tab();
             self.invalidate();
@@ -1340,6 +1450,7 @@ impl WindowModel {
                 self.tab_bar.tabs[tab_idx].view_indices.clear();
                 self.tab_bar.tabs[tab_idx].selection.clear();
                 self.tab_extras[tab_idx].loading = true;
+                self.bump_tab_selection_version(tab_idx);
                 let gen = self.tab_bar.tabs[tab_idx].next_generation();
                 let tab_id = self.tab_extras[tab_idx].tab_id;
                 self.last_prefetch_key = None;
@@ -1349,8 +1460,10 @@ impl WindowModel {
                     .set_scope_min_generation(tab_id, gen);
                 let parsed = parse_search_query(&trimmed);
                 let cancel = Arc::new(AtomicBool::new(false));
-                let mailbox = Arc::clone(&self.shared.borrow().mailbox);
-                let hwnd_raw = hwnd_key(self.hwnd);
+                let (mailbox, tab_routes) = {
+                    let s = self.shared.borrow();
+                    (Arc::clone(&s.mailbox), Arc::clone(&s.tab_routes))
+                };
                 let handle = start_recursive_search(
                     root,
                     parsed,
@@ -1365,10 +1478,12 @@ impl WindowModel {
                                 done,
                             });
                         }
-                        let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
-                        unsafe {
-                            let _ = PostMessageW(Some(hwnd), WM_APP_DRAIN_CMDS, WPARAM(0), LPARAM(0));
-                        }
+                        SharedAppContext::wake_tab(
+                            &tab_routes,
+                            tab_id,
+                            WM_APP_DRAIN_CMDS,
+                            WPARAM(0),
+                        );
                     }),
                 );
                 self.tab_bar.tabs[tab_idx].search_handle = Some(handle);
@@ -1519,10 +1634,32 @@ impl WindowModel {
         self.tab_bar.tabs[tab_idx].sort_order = next_order;
         self.rebuild_tab_view_indices(tab_idx);
         self.tab_bar.tabs[tab_idx].selection.clear();
+        self.bump_tab_selection_version(tab_idx);
         self.last_prefetch_key = None;
         self.save_active_folder_prefs();
         self.sync_ui_from_active_tab();
         self.invalidate();
+    }
+
+    fn trigger_properties(&self) {
+        let paths = self.selected_filesystem_paths();
+        let target = if let Some(first) = paths.into_iter().next() {
+            Some(first)
+        } else if let Location::Path(ref dir) = self.active_tab().location {
+            Some(dir.clone())
+        } else {
+            None
+        };
+        if let Some(path) = target {
+            self.shared.borrow().push_cmd(
+                ControllerCmd::ExecuteFileOp(FileOpCmd::OpenPath {
+                    hwnd: self.hwnd,
+                    path,
+                    verb: Some("properties".to_string()),
+                }),
+                Some(self.hwnd),
+            );
+        }
     }
 
     fn trigger_command_action(&mut self, id: CommandId) {
@@ -1572,9 +1709,11 @@ impl WindowModel {
             }
             CommandId::Paste => {
                 if let Location::Path(dest_dir) = self.active_tab().location.clone() {
+                    let tab_id = self.active_extra().tab_id;
                     self.shared.borrow().push_cmd(
                         ControllerCmd::ExecuteFileOp(FileOpCmd::Paste {
                             hwnd: self.hwnd,
+                            tab_id,
                             dest_dir,
                         }),
                         Some(self.hwnd),
@@ -1692,9 +1831,11 @@ impl WindowModel {
         }
         let paths = self.selected_filesystem_paths();
         if !paths.is_empty() {
+            let tab_id = self.active_extra().tab_id;
             self.shared.borrow().push_cmd(
                 ControllerCmd::ExecuteFileOp(FileOpCmd::Delete {
                     hwnd: self.hwnd,
+                    tab_id,
                     paths,
                     permanent,
                 }),
@@ -1767,6 +1908,220 @@ impl WindowModel {
                 }
             }
         }
+    }
+
+    fn handle_key_shortcut(&mut self, vk: u16, ctrl: bool, shift: bool, alt: bool) -> bool {
+        // Global shortcuts
+        if ctrl && !alt {
+            match vk {
+                x if x == b'T' as u16 => {
+                    self.add_and_activate_tab(Location::Home);
+                    return true;
+                }
+                x if x == b'W' as u16 => {
+                    let idx = self.tab_bar.active_idx;
+                    self.close_tab_or_window(idx);
+                    return true;
+                }
+                x if x == VK_TAB.0 => {
+                    self.cycle_tab(shift);
+                    return true;
+                }
+                x if x == b'L' as u16 => {
+                    self.open_address_edit();
+                    return true;
+                }
+                x if x == b'F' as u16 || x == b'E' as u16 => {
+                    self.open_search_edit();
+                    return true;
+                }
+                x if x == b'N' as u16 && !shift => {
+                    let loc = self.active_tab().location.clone();
+                    self.shared
+                        .borrow()
+                        .push_cmd(ControllerCmd::NewWindow(loc), Some(self.hwnd));
+                    return true;
+                }
+                x if x == b'N' as u16 && shift => {
+                    if let Location::Path(parent) = self.active_tab().location.clone() {
+                        let tab_id = self.active_extra().tab_id;
+                        self.shared.borrow().push_cmd(
+                            ControllerCmd::ExecuteFileOp(FileOpCmd::NewFolder {
+                                hwnd: self.hwnd,
+                                tab_id,
+                                parent,
+                            }),
+                            Some(self.hwnd),
+                        );
+                    }
+                    return true;
+                }
+                x if x == b'X' as u16 => {
+                    self.trigger_command_action(CommandId::Cut);
+                    return true;
+                }
+                x if x == b'C' as u16 => {
+                    self.trigger_command_action(CommandId::Copy);
+                    return true;
+                }
+                x if x == b'V' as u16 => {
+                    self.trigger_command_action(CommandId::Paste);
+                    return true;
+                }
+                x if x == b'A' as u16
+                    && !Self::is_home_or_this_pc(&self.active_tab().location) =>
+                {
+                    let idx = self.tab_bar.active_idx;
+                    let item_count = self.tab_bar.tabs[idx].view_indices.len();
+                    let ModelParts {
+                        tab_bar, viewport, ..
+                    } = split_model(self);
+                    viewport.select_all(item_count, &mut tab_bar.tabs[idx].selection);
+                    self.bump_tab_selection_version(idx);
+                    self.sync_ui_from_active_tab();
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        if alt && !ctrl {
+            match vk {
+                x if x == b'D' as u16 => {
+                    self.open_address_edit();
+                    return true;
+                }
+                x if x == VK_RETURN.0 && !shift => {
+                    self.trigger_properties();
+                    return true;
+                }
+                x if x == VK_LEFT.0 => {
+                    self.go_back();
+                    return true;
+                }
+                x if x == VK_RIGHT.0 => {
+                    self.go_forward();
+                    return true;
+                }
+                x if x == VK_UP.0 => {
+                    self.go_up();
+                    return true;
+                }
+                x if x == b'P' as u16 && shift => {
+                    self.toggle_details_pane();
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        if !ctrl && !alt {
+            match vk {
+                x if x == VK_F2.0 => {
+                    self.open_rename_edit();
+                    return true;
+                }
+                x if x == VK_F5.0 => {
+                    self.refresh_active_tab();
+                    return true;
+                }
+                x if x == VK_DELETE.0 => {
+                    self.trigger_delete(shift);
+                    return true;
+                }
+                x if x == VK_RETURN.0 => {
+                    self.activate_selected_item();
+                    return true;
+                }
+                x if x == VK_BACK.0 => {
+                    self.go_up();
+                    return true;
+                }
+                x if x == VK_ESCAPE.0 => {
+                    if let Some(p) = self.active_popup.take() {
+                        p.close();
+                        return true;
+                    }
+                    if self.active_tab().search_active {
+                        self.start_search(String::new());
+                        return true;
+                    }
+                    if !self.active_tab().selection.is_empty() {
+                        let idx = self.tab_bar.active_idx;
+                        self.active_tab_mut().selection.clear();
+                        self.bump_tab_selection_version(idx);
+                        self.sync_ui_from_active_tab();
+                        return true;
+                    }
+                }
+                x if x == VK_APPS.0 || (x == VK_F10.0 && shift) => {
+                    let loc = self.active_tab().location.clone();
+                    if let Location::Path(dir) = loc {
+                        let paths = self.selected_filesystem_paths();
+                        let target_paths = if paths.is_empty() { vec![dir] } else { paths };
+                        let pt = self
+                            .viewport
+                            .focused_idx
+                            .map(|fi| {
+                                let r = self.viewport.item_rect(fi);
+                                client_dip_to_screen_pt(self.hwnd, r.x + 24.0, r.bottom(), self.dpi)
+                            })
+                            .unwrap_or_else(|| {
+                                client_dip_to_screen_pt(
+                                    self.hwnd,
+                                    self.layout.viewport.x + 40.0,
+                                    self.layout.viewport.y + 40.0,
+                                    self.dpi,
+                                )
+                            });
+                        self.shared.borrow().push_cmd(
+                            ControllerCmd::OpenShellContextMenu {
+                                hwnd: self.hwnd,
+                                paths: target_paths,
+                                screen_pt: pt,
+                            },
+                            Some(self.hwnd),
+                        );
+                        return true;
+                    }
+                }
+                y if (y == VK_UP.0
+                    || y == VK_DOWN.0
+                    || y == VK_LEFT.0
+                    || y == VK_RIGHT.0
+                    || y == VK_HOME.0
+                    || y == VK_END.0
+                    || y == VK_PRIOR.0
+                    || y == VK_NEXT.0)
+                    && !Self::is_home_or_this_pc(&self.active_tab().location) =>
+                {
+                    let idx = self.tab_bar.active_idx;
+                    let item_count = self.tab_bar.tabs[idx].view_indices.len();
+                    let moved = {
+                        let ModelParts {
+                            tab_bar, viewport, ..
+                        } = split_model(self);
+                        viewport.navigate_key(
+                            vk,
+                            shift,
+                            ctrl,
+                            item_count,
+                            &mut tab_bar.tabs[idx].selection,
+                        )
+                    };
+                    if moved {
+                        self.bump_tab_selection_version(idx);
+                        self.save_active_scroll();
+                        self.trigger_visible_thumbnails_if_needed();
+                        self.sync_ui_from_active_tab();
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        false
     }
 
     fn invalidate(&self) {
@@ -2173,6 +2528,7 @@ impl ExplorerWindowHandler {
                     }
                     NavPaneAction::RequestSubdirs { node_id, path } => {
                         let mailbox = Arc::clone(&m.shared.borrow().mailbox);
+                        let alive = Arc::clone(&m.alive);
                         let hwnd_raw = hwnd_key(m.hwnd);
                         let _ = std::thread::Builder::new()
                             .name("nav-subdirs".to_string())
@@ -2186,15 +2542,12 @@ impl ExplorerWindowHandler {
                                         result,
                                     });
                                 }
-                                let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
-                                unsafe {
-                                    let _ = PostMessageW(
-                                        Some(hwnd),
-                                        WM_APP_DRAIN_CMDS,
-                                        WPARAM(0),
-                                        LPARAM(0),
-                                    );
-                                }
+                                SharedAppContext::wake_window_if_alive(
+                                    hwnd_raw,
+                                    &alive,
+                                    WM_APP_DRAIN_CMDS,
+                                    WPARAM(0),
+                                );
                             });
                     }
                 }
@@ -2220,6 +2573,8 @@ impl ExplorerWindowHandler {
                     }
                 }
                 if changed {
+                    let active_idx = m.tab_bar.active_idx;
+                    m.bump_tab_selection_version(active_idx);
                     m.sync_ui_from_active_tab();
                 }
                 return true;
@@ -2262,6 +2617,7 @@ impl ExplorerWindowHandler {
                             tab_bar, viewport, ..
                         } = split_model(m);
                         viewport.click_item(view_idx, false, false, &mut tab_bar.tabs[idx].selection);
+                        m.bump_tab_selection_version(idx);
                         m.activate_selected_item();
                         return true;
                     }
@@ -2283,6 +2639,7 @@ impl ExplorerWindowHandler {
                             tab_bar, viewport, ..
                         } = split_model(m);
                         viewport.click_item(view_idx, ctrl, shift, &mut tab_bar.tabs[idx].selection);
+                        m.bump_tab_selection_version(idx);
                         m.sync_ui_from_active_tab();
                         if is_fs {
                             m.pending_item_drag = Some(PendingItemDrag {
@@ -2297,10 +2654,11 @@ impl ExplorerWindowHandler {
                     return true;
                 }
                 Some(ViewportHit::Background) => {
+                    let idx = m.tab_bar.active_idx;
                     if !ctrl {
                         m.active_tab_mut().selection.clear();
+                        m.bump_tab_selection_version(idx);
                     }
-                    let idx = m.tab_bar.active_idx;
                     let ModelParts {
                         tab_bar, viewport, ..
                     } = split_model(m);
@@ -2411,6 +2769,7 @@ impl WindowEventHandler for ExplorerWindowHandler {
             };
             let idx = m.tab_bar.active_idx;
             let status_error = m.tab_extras[idx].status_error.clone();
+            let sel_ver = m.tab_extras[idx].selection_version;
             let ModelParts {
                 tab_bar,
                 viewport,
@@ -2434,7 +2793,7 @@ impl WindowEventHandler for ExplorerWindowHandler {
                 status_error.as_deref(),
             );
             if layout.details_pane.width > 0.0 {
-                details_pane.render(
+                details_pane.render_cached(
                     ctx.rt,
                     ctx.graphics,
                     ctx.theme,
@@ -2446,6 +2805,8 @@ impl WindowEventHandler for ExplorerWindowHandler {
                     &icon_cache,
                     dpi,
                     None,
+                    tab.generation,
+                    sel_ver,
                 );
             }
             status_bar.render(ctx.rt, ctx.graphics, ctx.theme, layout.status_bar);
@@ -2457,6 +2818,7 @@ impl WindowEventHandler for ExplorerWindowHandler {
         if layout.details_pane.width > 0.0 {
             let icon_cache = Arc::clone(&m.shared.borrow().icon_cache);
             let idx = m.tab_bar.active_idx;
+            let sel_ver = m.tab_extras[idx].selection_version;
             let ModelParts {
                 tab_bar,
                 home_view,
@@ -2464,7 +2826,7 @@ impl WindowEventHandler for ExplorerWindowHandler {
                 ..
             } = split_model(&mut m);
             let tab = &tab_bar.tabs[idx];
-            details_pane.render(
+            details_pane.render_cached(
                 ctx.rt,
                 ctx.graphics,
                 ctx.theme,
@@ -2476,6 +2838,8 @@ impl WindowEventHandler for ExplorerWindowHandler {
                 &icon_cache,
                 ctx.dpi,
                 Some(home_view),
+                tab.generation,
+                sel_ver,
             );
         }
         m.status_bar
@@ -2603,6 +2967,7 @@ impl WindowEventHandler for ExplorerWindowHandler {
             } = split_model(&mut m);
             let tab = &mut tab_bar.tabs[idx];
             viewport.update_marquee(x_dip, y_dip, tab.view_indices.len(), &mut tab.selection);
+            m.bump_tab_selection_version(idx);
             m.sync_ui_from_active_tab();
             return true;
         }
@@ -2872,6 +3237,7 @@ impl WindowEventHandler for ExplorerWindowHandler {
                         tab_bar, viewport, ..
                     } = split_model(&mut m);
                     viewport.click_item(pending.view_idx, false, false, &mut tab_bar.tabs[idx].selection);
+                    m.bump_tab_selection_version(idx);
                     m.sync_ui_from_active_tab();
                     dirty = true;
                 }
@@ -2947,203 +3313,7 @@ impl WindowEventHandler for ExplorerWindowHandler {
         let ctrl = is_key_down(VK_CONTROL.0);
         let shift = is_key_down(VK_SHIFT.0);
         let alt = is_key_down(VK_MENU.0);
-
-        // Global shortcuts
-        if ctrl && !alt {
-            match vk {
-                x if x == b'T' as u16 => {
-                    m.add_and_activate_tab(Location::Home);
-                    return true;
-                }
-                x if x == b'W' as u16 => {
-                    let idx = m.tab_bar.active_idx;
-                    m.close_tab_or_window(idx);
-                    return true;
-                }
-                x if x == VK_TAB.0 => {
-                    m.cycle_tab(shift);
-                    return true;
-                }
-                x if x == b'L' as u16 => {
-                    m.open_address_edit();
-                    return true;
-                }
-                x if x == b'F' as u16 || x == b'E' as u16 => {
-                    m.open_search_edit();
-                    return true;
-                }
-                x if x == b'N' as u16 && shift => {
-                    if let Location::Path(parent) = m.active_tab().location.clone() {
-                        let tab_id = m.active_extra().tab_id;
-                        m.shared.borrow().push_cmd(
-                            ControllerCmd::ExecuteFileOp(FileOpCmd::NewFolder {
-                                hwnd: m.hwnd,
-                                tab_id,
-                                parent,
-                            }),
-                            Some(m.hwnd),
-                        );
-                    }
-                    return true;
-                }
-                x if x == b'X' as u16 => {
-                    m.trigger_command_action(CommandId::Cut);
-                    return true;
-                }
-                x if x == b'C' as u16 => {
-                    m.trigger_command_action(CommandId::Copy);
-                    return true;
-                }
-                x if x == b'V' as u16 => {
-                    m.trigger_command_action(CommandId::Paste);
-                    return true;
-                }
-                x if x == b'A' as u16
-                    && !WindowModel::is_home_or_this_pc(&m.active_tab().location) =>
-                {
-                    let idx = m.tab_bar.active_idx;
-                    let item_count = m.tab_bar.tabs[idx].view_indices.len();
-                    let ModelParts {
-                        tab_bar, viewport, ..
-                    } = split_model(&mut m);
-                    viewport.select_all(item_count, &mut tab_bar.tabs[idx].selection);
-                    m.sync_ui_from_active_tab();
-                    return true;
-                }
-                _ => {}
-            }
-        }
-
-        if alt && !ctrl {
-            match vk {
-                x if x == b'D' as u16 => {
-                    m.open_address_edit();
-                    return true;
-                }
-                x if x == VK_LEFT.0 => {
-                    m.go_back();
-                    return true;
-                }
-                x if x == VK_RIGHT.0 => {
-                    m.go_forward();
-                    return true;
-                }
-                x if x == VK_UP.0 => {
-                    m.go_up();
-                    return true;
-                }
-                x if x == b'P' as u16 && shift => {
-                    m.toggle_details_pane();
-                    return true;
-                }
-                _ => {}
-            }
-        }
-
-        if !ctrl && !alt {
-            match vk {
-                x if x == VK_F2.0 => {
-                    m.open_rename_edit();
-                    return true;
-                }
-                x if x == VK_F5.0 => {
-                    m.refresh_active_tab();
-                    return true;
-                }
-                x if x == VK_DELETE.0 => {
-                    m.trigger_delete(shift);
-                    return true;
-                }
-                x if x == VK_RETURN.0 => {
-                    m.activate_selected_item();
-                    return true;
-                }
-                x if x == VK_BACK.0 => {
-                    m.go_up();
-                    return true;
-                }
-                x if x == VK_ESCAPE.0 => {
-                    if let Some(p) = m.active_popup.take() {
-                        p.close();
-                        return true;
-                    }
-                    if m.active_tab().search_active {
-                        m.start_search(String::new());
-                        return true;
-                    }
-                    if !m.active_tab().selection.is_empty() {
-                        m.active_tab_mut().selection.clear();
-                        m.sync_ui_from_active_tab();
-                        return true;
-                    }
-                }
-                x if x == VK_APPS.0 || (x == VK_F10.0 && shift) => {
-                    let loc = m.active_tab().location.clone();
-                    if let Location::Path(dir) = loc {
-                        let paths = m.selected_filesystem_paths();
-                        let target_paths = if paths.is_empty() { vec![dir] } else { paths };
-                        let pt = m
-                            .viewport
-                            .focused_idx
-                            .map(|fi| {
-                                let r = m.viewport.item_rect(fi);
-                                client_dip_to_screen_pt(m.hwnd, r.x + 24.0, r.bottom(), m.dpi)
-                            })
-                            .unwrap_or_else(|| {
-                                client_dip_to_screen_pt(
-                                    m.hwnd,
-                                    m.layout.viewport.x + 40.0,
-                                    m.layout.viewport.y + 40.0,
-                                    m.dpi,
-                                )
-                            });
-                        m.shared.borrow().push_cmd(
-                            ControllerCmd::OpenShellContextMenu {
-                                hwnd: m.hwnd,
-                                paths: target_paths,
-                                screen_pt: pt,
-                            },
-                            Some(m.hwnd),
-                        );
-                        return true;
-                    }
-                }
-                y if (y == VK_UP.0
-                    || y == VK_DOWN.0
-                    || y == VK_LEFT.0
-                    || y == VK_RIGHT.0
-                    || y == VK_HOME.0
-                    || y == VK_END.0
-                    || y == VK_PRIOR.0
-                    || y == VK_NEXT.0)
-                    && !WindowModel::is_home_or_this_pc(&m.active_tab().location) =>
-                {
-                    let idx = m.tab_bar.active_idx;
-                    let item_count = m.tab_bar.tabs[idx].view_indices.len();
-                    let moved = {
-                        let ModelParts {
-                            tab_bar, viewport, ..
-                        } = split_model(&mut m);
-                        viewport.navigate_key(
-                            vk,
-                            shift,
-                            ctrl,
-                            item_count,
-                            &mut tab_bar.tabs[idx].selection,
-                        )
-                    };
-                    if moved {
-                        m.save_active_scroll();
-                        m.trigger_visible_thumbnails_if_needed();
-                        m.sync_ui_from_active_tab();
-                        return true;
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        false
+        m.handle_key_shortcut(vk, ctrl, shift, alt)
     }
 
     fn on_char(&mut self, ch: char) -> bool {
@@ -3178,6 +3348,7 @@ impl WindowEventHandler for ExplorerWindowHandler {
             } = split_model(&mut m);
             viewport.click_item(target_idx, false, false, &mut tab_bar.tabs[idx].selection);
             viewport.ensure_visible(target_idx, count);
+            m.bump_tab_selection_version(idx);
             m.save_active_scroll();
             m.trigger_visible_thumbnails_if_needed();
             m.sync_ui_from_active_tab();
@@ -3212,19 +3383,10 @@ impl WindowEventHandler for ExplorerWindowHandler {
             WM_APP_DIR_CHANGED => {
                 let token = wparam.0 as u64;
                 if let Some(tab_idx) = m.tab_extras.iter().position(|e| e.watch_token == token) {
-                    if let Location::Path(path) = m.tab_bar.tabs[tab_idx].location.clone() {
-                        if !path.is_dir() {
-                            m.tab_bar.tabs[tab_idx].watcher = None;
-                            let fallback = resolve_fallback_location(&path);
-                            m.tab_bar.tabs[tab_idx].navigate_to(fallback);
-                            m.apply_folder_prefs_for_location(tab_idx);
-                            let strip = m.layout.tab_strip;
-                            m.tab_bar.compute_layout(strip);
-                            m.start_load_for_tab(tab_idx, false);
-                            m.invalidate();
-                        } else if !m.tab_bar.tabs[tab_idx].search_active {
-                            m.start_load_for_tab(tab_idx, true);
-                        }
+                    if matches!(m.tab_bar.tabs[tab_idx].location, Location::Path(_))
+                        && !m.tab_bar.tabs[tab_idx].search_active
+                    {
+                        m.start_load_for_tab(tab_idx, true);
                     }
                 }
                 Some(LRESULT(0))
@@ -3277,6 +3439,7 @@ impl WindowEventHandler for ExplorerWindowHandler {
 
     fn on_destroy(&mut self, hwnd: HWND) {
         if let Ok(mut m) = self.model.try_borrow_mut() {
+            m.alive.store(false, Ordering::Release);
             m.close_inline_edit();
             if let Some(p) = m.active_popup.take() {
                 p.close();
@@ -3284,17 +3447,17 @@ impl WindowEventHandler for ExplorerWindowHandler {
             for tab in &mut m.tab_bar.tabs {
                 tab.cancel_background_work();
             }
-            let cache = Arc::clone(&m.shared.borrow().icon_cache);
+            let s = m.shared.borrow();
+            let cache = Arc::clone(&s.icon_cache);
             for extra in &m.tab_extras {
+                s.unregister_tab_route_if_hwnd(extra.tab_id, hwnd);
                 cache.drop_scope(extra.tab_id);
             }
             unsafe {
                 let _ = RemoveClipboardFormatListener(hwnd);
             }
             let _ = revoke_drop_target(hwnd);
-            m.shared
-                .borrow()
-                .push_cmd(ControllerCmd::CloseWindow(hwnd), None);
+            s.push_cmd(ControllerCmd::CloseWindow(hwnd), None);
         }
     }
 }
@@ -3351,6 +3514,7 @@ impl AppController {
             pending_cmds: Rc::new(RefCell::new(VecDeque::new())),
             mailbox,
             active_hwnd,
+            tab_routes: Arc::new(Mutex::new(HashMap::new())),
         }));
 
         let controller = Self {
@@ -3455,6 +3619,7 @@ impl AppController {
 
         // Register OLE IDropTarget for external/internal file drops
         let mailbox_drop = Arc::clone(&self.shared.borrow().mailbox);
+        let alive_drop = Arc::clone(&model.borrow().alive);
         let hwnd_raw = hwnd_key(hwnd);
         let _ = register_drop_target(
             hwnd,
@@ -3466,10 +3631,12 @@ impl AppController {
                         effect,
                     });
                 }
-                let target_hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
-                unsafe {
-                    let _ = PostMessageW(Some(target_hwnd), WM_APP_DRAIN_CMDS, WPARAM(0), LPARAM(0));
-                }
+                SharedAppContext::wake_window_if_alive(
+                    hwnd_raw,
+                    &alive_drop,
+                    WM_APP_DRAIN_CMDS,
+                    WPARAM(0),
+                );
             }),
         );
 
@@ -3647,6 +3814,11 @@ impl AppController {
 
         if let Some(dst) = self.windows.get(&hwnd_key(target_hwnd)) {
             let mut m = dst.model.borrow_mut();
+            let dst_alive = Arc::clone(&m.alive);
+            let moved_tab_id = removed_extra.tab_id;
+            m.shared
+                .borrow()
+                .register_tab_route(moved_tab_id, target_hwnd, &dst_alive);
             m.save_active_scroll();
             m.close_inline_edit();
             m.tab_bar.tabs.push(removed_tab);
@@ -3721,8 +3893,28 @@ impl AppController {
         }
     }
 
+    fn spawn_file_op<F>(&self, tab_id: u64, op: F)
+    where
+        F: FnOnce() -> FileOpCompletion + Send + 'static,
+    {
+        let (mailbox, tab_routes) = {
+            let s = self.shared.borrow();
+            (Arc::clone(&s.mailbox), Arc::clone(&s.tab_routes))
+        };
+        let _ = std::thread::Builder::new()
+            .name("file-op".to_string())
+            .spawn(move || {
+                let _com = StaComGuard::init().ok();
+                let completion = op();
+                if let Ok(mut mb) = mailbox.lock() {
+                    mb.file_ops.push_back(completion);
+                }
+                SharedAppContext::wake_tab(&tab_routes, tab_id, WM_APP_DRAIN_CMDS, WPARAM(0));
+            });
+    }
+
     fn drain_async_mailbox(&mut self) {
-        let (scans, subdirs, bc_subdirs, recycles, batches, drives_list, ipc_opens, drops) = {
+        let (scans, subdirs, bc_subdirs, recycles, batches, drives_list, ipc_opens, drops, file_ops) = {
             let s = self.shared.borrow();
             let Ok(mut mb) = s.mailbox.lock() else {
                 return;
@@ -3736,6 +3928,7 @@ impl AppController {
                 mb.drives.drain(..).collect::<Vec<_>>(),
                 mb.ipc_opens.drain(..).collect::<Vec<_>>(),
                 mb.drops.drain(..).collect::<Vec<_>>(),
+                mb.file_ops.drain(..).collect::<Vec<_>>(),
             )
         };
 
@@ -3817,24 +4010,26 @@ impl AppController {
                         } else {
                             m.tab_bar.tabs[tab_idx].selection.clear();
                         }
+                        m.bump_tab_selection_version(tab_idx);
                         if let Some(scroll) = m.tab_extras[tab_idx].pending_scroll.take() {
                             m.tab_bar.tabs[tab_idx].scroll_offset = scroll;
                         }
 
-                        if let Some((rename_tab_id, target_name)) = m.pending_rename_after_scan.take() {
-                            if rename_tab_id == scan.tab_id {
-                                let names = HashSet::from([target_name]);
-                                let sel = restore_selection_by_names(
-                                    &m.tab_bar.tabs[tab_idx].snapshot,
-                                    &m.tab_bar.tabs[tab_idx].view_indices,
-                                    &names,
-                                );
-                                if !sel.is_empty() {
-                                    m.tab_bar.tabs[tab_idx].selection = sel;
-                                    if tab_idx == m.tab_bar.active_idx {
-                                        m.sync_ui_from_active_tab();
-                                        m.open_rename_edit();
-                                    }
+                        if let Some(target_name) =
+                            m.tab_extras[tab_idx].pending_rename_after_scan.take()
+                        {
+                            let names = HashSet::from([target_name]);
+                            let sel = restore_selection_by_names(
+                                &m.tab_bar.tabs[tab_idx].snapshot,
+                                &m.tab_bar.tabs[tab_idx].view_indices,
+                                &names,
+                            );
+                            if !sel.is_empty() {
+                                m.tab_bar.tabs[tab_idx].selection = sel;
+                                m.bump_tab_selection_version(tab_idx);
+                                if tab_idx == m.tab_bar.active_idx {
+                                    m.sync_ui_from_active_tab();
+                                    m.open_rename_edit();
                                 }
                             }
                         }
@@ -3862,7 +4057,7 @@ impl AppController {
                     }
                     Err(err)
                         if matches!(err, ScanError::NotFound)
-                            || (matches!(err, ScanError::AccessDenied) && !scan.path.is_dir()) =>
+                            || (matches!(err, ScanError::AccessDenied) && !scan.path_still_exists) =>
                     {
                         m.tab_bar.tabs[tab_idx].watcher = None;
                         let fallback = resolve_fallback_location(&scan.path);
@@ -3914,6 +4109,7 @@ impl AppController {
                 m.tab_bar.tabs[tab_idx].snapshot = snap;
                 m.rebuild_tab_view_indices(tab_idx);
                 m.tab_bar.tabs[tab_idx].selection.clear();
+                m.bump_tab_selection_version(tab_idx);
                 if tab_idx == m.tab_bar.active_idx {
                     m.sync_ui_from_active_tab();
                 }
@@ -3972,28 +4168,67 @@ impl AppController {
         }
 
         for drop in drops {
-            if let Some(win) = self.windows.get(&drop.hwnd_raw) {
-                let hwnd = win.host.hwnd();
-                let dest_dir = {
-                    let m = win.model.borrow();
-                    if let Location::Path(ref dir) = m.active_tab().location {
-                        Some(dir.clone())
-                    } else {
-                        None
-                    }
-                };
-                if let Some(dest) = dest_dir {
-                    let is_move = (drop.effect & DROPEFFECT_MOVE_BIT) != 0;
-                    let res = if is_move {
-                        op_move_items(hwnd, &drop.paths, &dest, false)
-                    } else {
-                        op_copy_items(hwnd, &drop.paths, &dest, false)
-                    };
-                    if res.is_ok() {
-                        let mut m = win.model.borrow_mut();
-                        m.refresh_active_tab();
-                    }
+            let target = self.windows.get(&drop.hwnd_raw).and_then(|win| {
+                let m = win.model.borrow();
+                if let Location::Path(ref dir) = m.active_tab().location {
+                    Some((hwnd_key(win.host.hwnd()), m.active_extra().tab_id, dir.clone()))
+                } else {
+                    None
                 }
+            });
+            if let Some((hwnd_raw, tab_id, dest)) = target {
+                let is_move = (drop.effect & DROPEFFECT_MOVE_BIT) != 0;
+                self.spawn_file_op(tab_id, move || {
+                    let owner = HWND(hwnd_raw as *mut std::ffi::c_void);
+                    let res = if is_move {
+                        op_move_items(owner, &drop.paths, &dest, false)
+                    } else {
+                        op_copy_items(owner, &drop.paths, &dest, false)
+                    };
+                    FileOpCompletion {
+                        tab_id,
+                        select_name: None,
+                        start_rename: false,
+                        clear_clipboard: false,
+                        preserve_scroll: true,
+                        clear_selection: false,
+                        error: res.err(),
+                    }
+                });
+            }
+        }
+
+        for comp in file_ops {
+            if comp.clear_clipboard {
+                let _ = clear_clipboard();
+            }
+            if let Some((model_rc, tab_idx)) = self.find_window_and_tab(comp.tab_id) {
+                let mut m = model_rc.borrow_mut();
+                if comp.clear_clipboard {
+                    m.can_paste = has_clipboard_paths();
+                }
+                if let Some(err) = comp.error {
+                    m.tab_extras[tab_idx].status_error = Some(err);
+                    if tab_idx == m.tab_bar.active_idx {
+                        m.sync_ui_from_active_tab();
+                    }
+                    m.invalidate();
+                    continue;
+                }
+                if comp.clear_selection {
+                    m.tab_bar.tabs[tab_idx].selection.clear();
+                    m.bump_tab_selection_version(tab_idx);
+                }
+                if comp.start_rename {
+                    m.tab_extras[tab_idx].pending_rename_after_scan = comp.select_name;
+                    m.start_load_for_tab_with_scroll(tab_idx, false, comp.preserve_scroll);
+                } else if let Some(name) = comp.select_name {
+                    m.start_load_for_tab_with_scroll(tab_idx, false, comp.preserve_scroll);
+                    m.tab_extras[tab_idx].pending_select_names = Some(HashSet::from([name]));
+                } else {
+                    m.start_load_for_tab(tab_idx, true);
+                }
+                m.invalidate();
             }
         }
     }
@@ -4129,6 +4364,7 @@ impl AppController {
                                 tab_bar, viewport, ..
                             } = split_model(&mut m);
                             viewport.select_all(count, &mut tab_bar.tabs[idx].selection);
+                            m.bump_tab_selection_version(idx);
                             m.sync_ui_from_active_tab();
                         }
                     }
@@ -4149,7 +4385,11 @@ impl AppController {
                 if let Some(win) = self.windows.get(&hwnd_key(hwnd)) {
                     let menu_host = Rc::clone(&win.menu_host);
                     let _ = menu_host.popup_for_paths(hwnd, &paths, screen_pt);
-                    win.model.borrow_mut().refresh_active_tab();
+                    if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                        if let Some(win) = self.windows.get(&hwnd_key(hwnd)) {
+                            win.model.borrow_mut().refresh_active_tab();
+                        }
+                    }
                 }
             }
             ControllerCmd::OpenRecycleContextMenu {
@@ -4193,8 +4433,10 @@ impl AppController {
             ControllerCmd::StartDragDrop { hwnd, paths } => {
                 release_mouse_capture_if_owned(hwnd);
                 let _ = start_drag_drop(&paths);
-                if let Some(win) = self.windows.get(&hwnd_key(hwnd)) {
-                    win.model.borrow_mut().refresh_active_tab();
+                if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                    if let Some(win) = self.windows.get(&hwnd_key(hwnd)) {
+                        win.model.borrow_mut().refresh_active_tab();
+                    }
                 }
             }
             ControllerCmd::TearOffTab {
@@ -4236,6 +4478,9 @@ impl AppController {
                     win.host.set_title(&title);
                 }
             }
+            ControllerCmd::NewWindow(loc) => {
+                let _ = self.open_window(loc, true, None);
+            }
             ControllerCmd::RefreshDrives => self.spawn_drives_refresh(),
             ControllerCmd::SaveConfig => self.shared.borrow().save_config(),
             ControllerCmd::ExecuteFileOp(op) => self.execute_file_op(op),
@@ -4257,29 +4502,51 @@ impl AppController {
                     win.host.invalidate();
                 }
             }
-            FileOpCmd::Paste { hwnd, dest_dir } => {
+            FileOpCmd::Paste {
+                hwnd,
+                tab_id,
+                dest_dir,
+            } => {
                 if let Some((paths, effect)) = read_paths_from_clipboard() {
-                    let res = match effect {
-                        ClipboardEffect::Copy => op_copy_items(hwnd, &paths, &dest_dir, false),
-                        ClipboardEffect::Move => op_move_items(hwnd, &paths, &dest_dir, false),
-                    };
-                    if res.is_ok() {
-                        if let Some(win) = self.windows.get(&hwnd_key(hwnd)) {
-                            win.model.borrow_mut().refresh_active_tab();
+                    let hwnd_raw = hwnd_key(hwnd);
+                    self.spawn_file_op(tab_id, move || {
+                        let owner = HWND(hwnd_raw as *mut std::ffi::c_void);
+                        let res = match effect {
+                            ClipboardEffect::Copy => op_copy_items(owner, &paths, &dest_dir, false),
+                            ClipboardEffect::Move => op_move_items(owner, &paths, &dest_dir, false),
+                        };
+                        FileOpCompletion {
+                            tab_id,
+                            select_name: None,
+                            start_rename: false,
+                            clear_clipboard: res.is_ok() && matches!(effect, ClipboardEffect::Move),
+                            preserve_scroll: true,
+                            clear_selection: false,
+                            error: res.err(),
                         }
-                    }
+                    });
                 }
             }
             FileOpCmd::Delete {
                 hwnd,
+                tab_id,
                 paths,
                 permanent,
             } => {
-                if op_delete_items(hwnd, &paths, permanent, false).is_ok() {
-                    if let Some(win) = self.windows.get(&hwnd_key(hwnd)) {
-                        win.model.borrow_mut().refresh_active_tab();
+                let hwnd_raw = hwnd_key(hwnd);
+                self.spawn_file_op(tab_id, move || {
+                    let owner = HWND(hwnd_raw as *mut std::ffi::c_void);
+                    let res = op_delete_items(owner, &paths, permanent, false);
+                    FileOpCompletion {
+                        tab_id,
+                        select_name: None,
+                        start_rename: false,
+                        clear_clipboard: false,
+                        preserve_scroll: true,
+                        clear_selection: false,
+                        error: res.err(),
                     }
-                }
+                });
             }
             FileOpCmd::Rename {
                 hwnd,
@@ -4287,70 +4554,114 @@ impl AppController {
                 item_path,
                 new_name,
             } => {
-                if op_rename_item(hwnd, &item_path, &new_name, false).is_ok() {
-                    if let Some((model_rc, tab_idx)) = self.find_window_and_tab(tab_id) {
-                        let mut m = model_rc.borrow_mut();
-                        m.tab_bar.tabs[tab_idx].selection.clear();
-                        m.start_load_for_tab_with_scroll(tab_idx, false, true);
-                        m.tab_extras[tab_idx].pending_select_names =
-                            Some(HashSet::from([new_name]));
+                let hwnd_raw = hwnd_key(hwnd);
+                self.spawn_file_op(tab_id, move || {
+                    let owner = HWND(hwnd_raw as *mut std::ffi::c_void);
+                    let res = op_rename_item(owner, &item_path, &new_name, false);
+                    FileOpCompletion {
+                        tab_id,
+                        select_name: res.is_ok().then_some(new_name),
+                        start_rename: false,
+                        clear_clipboard: false,
+                        preserve_scroll: true,
+                        clear_selection: true,
+                        error: res.err(),
                     }
-                }
+                });
             }
             FileOpCmd::NewFolder {
                 hwnd,
                 tab_id,
                 parent,
             } => {
-                let name = generate_unique_name(&parent, "New folder", None);
-                if op_new_folder(hwnd, &parent, &name, false).is_ok() {
-                    if let Some((model_rc, tab_idx)) = self.find_window_and_tab(tab_id) {
-                        let mut m = model_rc.borrow_mut();
-                        m.pending_rename_after_scan = Some((tab_id, name));
-                        m.start_load_for_tab_with_scroll(tab_idx, false, true);
+                let hwnd_raw = hwnd_key(hwnd);
+                self.spawn_file_op(tab_id, move || {
+                    let owner = HWND(hwnd_raw as *mut std::ffi::c_void);
+                    let name = generate_unique_name(&parent, "New folder", None);
+                    let res = op_new_folder(owner, &parent, &name, false);
+                    FileOpCompletion {
+                        tab_id,
+                        select_name: res.is_ok().then_some(name),
+                        start_rename: true,
+                        clear_clipboard: false,
+                        preserve_scroll: true,
+                        clear_selection: false,
+                        error: res.err(),
                     }
-                }
+                });
             }
             FileOpCmd::NewFile { tab_id, parent } => {
-                let name = generate_unique_name(&parent, "New Text Document", Some("txt"));
-                if op_new_file(&parent, &name).is_ok() {
-                    if let Some((model_rc, tab_idx)) = self.find_window_and_tab(tab_id) {
-                        let mut m = model_rc.borrow_mut();
-                        m.pending_rename_after_scan = Some((tab_id, name));
-                        m.start_load_for_tab_with_scroll(tab_idx, false, true);
+                self.spawn_file_op(tab_id, move || {
+                    let name = generate_unique_name(&parent, "New Text Document", Some("txt"));
+                    let res = op_new_file(&parent, &name);
+                    FileOpCompletion {
+                        tab_id,
+                        select_name: res.is_ok().then_some(name),
+                        start_rename: true,
+                        clear_clipboard: false,
+                        preserve_scroll: true,
+                        clear_selection: false,
+                        error: res.err(),
                     }
-                }
+                });
             }
             FileOpCmd::RestoreRecycle {
                 hwnd,
                 tab_id,
                 items,
             } => {
-                let refs: Vec<&RecycleItem> = items.iter().collect();
-                if restore_recycle_items(hwnd, &refs).is_ok() {
-                    if let Some((model_rc, tab_idx)) = self.find_window_and_tab(tab_id) {
-                        model_rc.borrow_mut().start_load_for_tab(tab_idx, false);
+                let hwnd_raw = hwnd_key(hwnd);
+                self.spawn_file_op(tab_id, move || {
+                    let owner = HWND(hwnd_raw as *mut std::ffi::c_void);
+                    let refs: Vec<&RecycleItem> = items.iter().collect();
+                    let res = restore_recycle_items(owner, &refs);
+                    FileOpCompletion {
+                        tab_id,
+                        select_name: None,
+                        start_rename: false,
+                        clear_clipboard: false,
+                        preserve_scroll: false,
+                        clear_selection: true,
+                        error: res.err(),
                     }
-                }
+                });
             }
             FileOpCmd::DeleteRecycle {
                 hwnd,
                 tab_id,
                 items,
             } => {
-                let refs: Vec<&RecycleItem> = items.iter().collect();
-                if delete_recycle_items(hwnd, &refs).is_ok() {
-                    if let Some((model_rc, tab_idx)) = self.find_window_and_tab(tab_id) {
-                        model_rc.borrow_mut().start_load_for_tab(tab_idx, false);
+                let hwnd_raw = hwnd_key(hwnd);
+                self.spawn_file_op(tab_id, move || {
+                    let owner = HWND(hwnd_raw as *mut std::ffi::c_void);
+                    let refs: Vec<&RecycleItem> = items.iter().collect();
+                    let res = delete_recycle_items(owner, &refs);
+                    FileOpCompletion {
+                        tab_id,
+                        select_name: None,
+                        start_rename: false,
+                        clear_clipboard: false,
+                        preserve_scroll: false,
+                        clear_selection: true,
+                        error: res.err(),
                     }
-                }
+                });
             }
             FileOpCmd::EmptyRecycle { hwnd, tab_id } => {
-                if empty_recycle_bin(hwnd).is_ok() {
-                    if let Some((model_rc, tab_idx)) = self.find_window_and_tab(tab_id) {
-                        model_rc.borrow_mut().start_load_for_tab(tab_idx, false);
+                let hwnd_raw = hwnd_key(hwnd);
+                self.spawn_file_op(tab_id, move || {
+                    let owner = HWND(hwnd_raw as *mut std::ffi::c_void);
+                    let res = empty_recycle_bin(owner);
+                    FileOpCompletion {
+                        tab_id,
+                        select_name: None,
+                        start_rename: false,
+                        clear_clipboard: false,
+                        preserve_scroll: false,
+                        clear_selection: true,
+                        error: res.err(),
                     }
-                }
+                });
             }
             FileOpCmd::OpenPath { hwnd, path, verb } => {
                 let _ = shell_open_path(hwnd, &path, verb.as_deref());
@@ -4365,6 +4676,13 @@ impl AppController {
                 anchor_x_px,
                 anchor_y_px,
             } => {
+                let Some(alive) = self
+                    .windows
+                    .get(&hwnd_key(hwnd))
+                    .map(|w| Arc::clone(&w.model.borrow().alive))
+                else {
+                    return;
+                };
                 let mailbox = Arc::clone(&self.shared.borrow().mailbox);
                 let hwnd_raw = hwnd_key(hwnd);
                 let _ = std::thread::Builder::new()
@@ -4380,11 +4698,12 @@ impl AppController {
                                 result,
                             });
                         }
-                        let target = HWND(hwnd_raw as *mut std::ffi::c_void);
-                        unsafe {
-                            let _ =
-                                PostMessageW(Some(target), WM_APP_DRAIN_CMDS, WPARAM(0), LPARAM(0));
-                        }
+                        SharedAppContext::wake_window_if_alive(
+                            hwnd_raw,
+                            &alive,
+                            WM_APP_DRAIN_CMDS,
+                            WPARAM(0),
+                        );
                     });
             }
         }
@@ -4411,12 +4730,49 @@ impl AppController {
     }
 }
 
+struct MutexHandleGuard(HANDLE);
+
+impl Drop for MutexHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 fn main() {
     let startup_arg = std::env::args_os().nth(1);
     let startup_path = parse_startup_path_arg(startup_arg.as_deref());
-    if try_send_ipc_open(startup_path.as_deref()) {
-        return;
-    }
+
+    let mutex =
+        unsafe { CreateMutexW(None, false, w!("Local\\rust-explorer-single-instance-v1")) };
+    let _instance_guard = match mutex {
+        Ok(h) => {
+            let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+            if already_exists {
+                for attempt in 0..20 {
+                    if try_send_ipc_open(startup_path.as_deref()) {
+                        unsafe {
+                            let _ = CloseHandle(h);
+                        }
+                        return;
+                    }
+                    if attempt < 19 {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                }
+            }
+            Some(MutexHandleGuard(h))
+        }
+        Err(_) => {
+            if try_send_ipc_open(startup_path.as_deref()) {
+                return;
+            }
+            None
+        }
+    };
 
     let _ole = match OleGuard::init() {
         Ok(g) => g,
@@ -4431,7 +4787,7 @@ fn main() {
     };
 
     let initial_location = match startup_path {
-        Some(p) if p.is_dir() => Location::Path(p),
+        Some(p) if is_unc_path(&p) || p.is_dir() => Location::Path(p),
         Some(p) => resolve_fallback_location(&p),
         None => Location::Home,
     };
@@ -4668,6 +5024,7 @@ mod tests {
             tab_id,
             generation: gen,
             path: tmp.path().to_path_buf(),
+            path_still_exists: true,
             result: Ok(new_snap),
         });
         ctrl.process_pending_commands();
@@ -4790,6 +5147,7 @@ mod tests {
             tab_id,
             generation: gen,
             path: sub.clone(),
+            path_still_exists: false,
             result: Err(ScanError::AccessDenied),
         });
         ctrl.process_pending_commands();
@@ -4821,6 +5179,7 @@ mod tests {
                 tab_id,
                 generation: next_gen,
                 path: missing_root_sub,
+                path_still_exists: false,
                 result: Err(ScanError::NotFound),
             });
             ctrl.process_pending_commands();
@@ -4889,5 +5248,165 @@ mod tests {
         drop(shared);
 
         ctrl.remove_and_destroy_window(hwnd);
+    }
+
+    #[test]
+    fn test_pending_rename_after_scan_isolated_per_tab() {
+        let _ole = OleGuard::init().expect("OLE init");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(tmp.path().join("New folder")).unwrap();
+        let snap = scan_directory(tmp.path(), None).expect("scan");
+
+        let mut ctrl = AppController::new(false).expect("AppController::new");
+        let hwnd = ctrl
+            .open_window(Location::Path(tmp.path().to_path_buf()), false, None)
+            .expect("open window");
+
+        let (tab0_id, tab0_gen, tab1_id, tab1_gen) = {
+            let win = &ctrl.windows[&hwnd_key(hwnd)];
+            let mut m = win.model.borrow_mut();
+            let next_gen0 = m.tab_bar.tabs[0].next_generation();
+            m.tab_extras[0].pending_rename_after_scan = Some("New folder".to_string());
+            let t0 = (m.tab_extras[0].tab_id, next_gen0);
+            m.add_and_activate_tab(Location::Home);
+            let t1 = (m.tab_extras[1].tab_id, m.tab_bar.tabs[1].generation);
+            assert!(m.tab_extras[1].pending_rename_after_scan.is_none());
+            (t0.0, t0.1, t1.0, t1.1)
+        };
+
+        // Scan completing on tab 1 must NOT consume tab 0's pending_rename_after_scan.
+        ctrl.shared.borrow().mailbox.lock().unwrap().scans.push_back(ScanCompletion {
+            tab_id: tab1_id,
+            generation: tab1_gen,
+            path: tmp.path().to_path_buf(),
+            path_still_exists: true,
+            result: Ok(snap.clone()),
+        });
+        ctrl.process_pending_commands();
+
+        {
+            let win = &ctrl.windows[&hwnd_key(hwnd)];
+            let m = win.model.borrow();
+            assert_eq!(
+                m.tab_extras[0].pending_rename_after_scan.as_deref(),
+                Some("New folder")
+            );
+            assert!(!m.inline_edit.is_open());
+        }
+
+        // Now complete tab 0's scan while tab 1 is active -> selects item on tab 0 without
+        // stealing inline edit onto inactive tab 1.
+        ctrl.shared.borrow().mailbox.lock().unwrap().scans.push_back(ScanCompletion {
+            tab_id: tab0_id,
+            generation: tab0_gen,
+            path: tmp.path().to_path_buf(),
+            path_still_exists: true,
+            result: Ok(snap),
+        });
+        ctrl.process_pending_commands();
+
+        {
+            let win = &ctrl.windows[&hwnd_key(hwnd)];
+            let m = win.model.borrow();
+            assert!(m.tab_extras[0].pending_rename_after_scan.is_none());
+            assert_eq!(m.tab_bar.tabs[0].selection, HashSet::from([0]));
+            assert!(!m.inline_edit.is_open());
+        }
+
+        ctrl.remove_and_destroy_window(hwnd);
+    }
+
+    #[test]
+    fn test_tab_route_updates_on_tear_off_and_merge() {
+        let _ole = OleGuard::init().expect("OLE init");
+        let mut ctrl = AppController::new(false).expect("AppController::new");
+        let hwnd1 = ctrl
+            .open_window(Location::Home, false, None)
+            .expect("open window 1");
+
+        let tab1_id = {
+            let win1 = &ctrl.windows[&hwnd_key(hwnd1)];
+            let mut m = win1.model.borrow_mut();
+            m.add_and_activate_tab(Location::ThisPc);
+            m.tab_extras[1].tab_id
+        };
+
+        let route_raw = |ctrl: &AppController, id: u64| -> Option<(isize, bool)> {
+            ctrl.shared
+                .borrow()
+                .tab_routes
+                .lock()
+                .unwrap()
+                .get(&id)
+                .map(|(raw, alive)| (*raw, alive.load(Ordering::Acquire)))
+        };
+
+        assert_eq!(route_raw(&ctrl, tab1_id), Some((hwnd1.0 as isize, true)));
+
+        let hwnd2 = ctrl
+            .tear_off_tab(hwnd1, 1, POINT { x: 400, y: 200 })
+            .expect("tear off");
+        assert_eq!(route_raw(&ctrl, tab1_id), Some((hwnd2.0 as isize, true)));
+
+        assert!(ctrl.merge_tab(hwnd2, 0, hwnd1));
+        assert_eq!(
+            route_raw(&ctrl, tab1_id),
+            Some((hwnd1.0 as isize, true)),
+            "merged tab route must point to surviving target window even after source HWND destruction"
+        );
+
+        ctrl.remove_and_destroy_window(hwnd1);
+        ctrl.process_pending_commands();
+    }
+
+    #[test]
+    fn test_shortcuts_ctrl_n_and_alt_enter() {
+        let _ole = OleGuard::init().expect("OLE init");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(tmp.path().join("doc.txt"), b"hello").unwrap();
+
+        let mut ctrl = AppController::new(false).expect("AppController::new");
+        let hwnd = ctrl
+            .open_window(Location::Path(tmp.path().to_path_buf()), false, None)
+            .expect("open window");
+
+        {
+            let win = &ctrl.windows[&hwnd_key(hwnd)];
+            let mut m = win.model.borrow_mut();
+            let snap = scan_directory(tmp.path(), None).expect("scan");
+            m.tab_bar.tabs[0].snapshot = snap;
+            m.rebuild_tab_view_indices(0);
+            m.tab_bar.tabs[0].selection.insert(0);
+            m.shared.borrow().pending_cmds.borrow_mut().clear();
+
+            assert!(m.handle_key_shortcut(b'N' as u16, true, false, false));
+            assert!(m.handle_key_shortcut(VK_RETURN.0, false, false, true));
+        }
+
+        let shared = ctrl.shared.borrow();
+        let cmds = shared.pending_cmds.borrow();
+        assert_eq!(cmds.len(), 2);
+        assert!(matches!(
+            cmds.front(),
+            Some(ControllerCmd::NewWindow(Location::Path(p))) if p == tmp.path()
+        ));
+        assert!(matches!(
+            cmds.get(1),
+            Some(ControllerCmd::ExecuteFileOp(FileOpCmd::OpenPath { path, verb: Some(v), .. }))
+                if path == &tmp.path().join("doc.txt") && v == "properties"
+        ));
+        drop(cmds);
+        drop(shared);
+
+        ctrl.remove_and_destroy_window(hwnd);
+    }
+
+    #[test]
+    fn test_unc_startup_arg_does_not_probe_network() {
+        let unc = std::ffi::OsStr::new(r"\\192.0.2.1\nonexistent_share\file.txt");
+        assert_eq!(
+            parse_startup_path_arg(Some(unc)),
+            Some(PathBuf::from(r"\\192.0.2.1\nonexistent_share\file.txt"))
+        );
     }
 }

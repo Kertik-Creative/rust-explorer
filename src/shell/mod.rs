@@ -50,12 +50,12 @@ pub fn ensure_filesystem_path(path: &Path) -> Result<(), String> {
 }
 
 /// RAII guard for apartment-threaded (STA) COM initialization on the current thread.
-pub(crate) struct StaComGuard {
+pub struct StaComGuard {
     should_uninit: bool,
 }
 
 impl StaComGuard {
-    pub(crate) fn init() -> Result<Self, String> {
+    pub fn init() -> Result<Self, String> {
         let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         if hr == S_OK || hr == S_FALSE {
             Ok(Self { should_uninit: true })
