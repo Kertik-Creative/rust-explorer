@@ -11,11 +11,14 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, RPC_E_CHANGED_MODE, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::System::DataExchange::{
+    AddClipboardFormatListener, RemoveClipboardFormatListener,
+};
 use windows::Win32::System::Ole::{OleFlushClipboard, OleInitialize, OleUninitialize};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, VK_APPS, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE,
-    VK_F10, VK_F2, VK_F5, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT,
-    VK_SHIFT, VK_TAB, VK_UP,
+    GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_APPS, VK_BACK, VK_CONTROL,
+    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F10, VK_F2, VK_F5, VK_HOME, VK_LEFT, VK_MENU,
+    VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetWindowRect,
@@ -35,7 +38,7 @@ use rust_explorer::core::snapshot::{
 use rust_explorer::core::sort::{build_view_indices, find_typeahead_index};
 use rust_explorer::core::watcher::DirWatcher;
 use rust_explorer::shell::clipboard::{
-    copy_paths_to_clipboard, read_paths_from_clipboard, ClipboardEffect,
+    copy_paths_to_clipboard, has_clipboard_paths, read_paths_from_clipboard, ClipboardEffect,
 };
 use rust_explorer::shell::context_menu::ContextMenuHost;
 use rust_explorer::shell::dnd::{register_drop_target, revoke_drop_target, start_drag_drop};
@@ -75,6 +78,7 @@ use rust_explorer::ui::window::{
 const WM_APP_DRAIN_CMDS: u32 = WM_APP + 0x10;
 const WM_APP_THUMB_READY: u32 = WM_APP + 0x16;
 const WM_APP_DIR_CHANGED: u32 = WM_APP + 0x17;
+const WM_CLIPBOARDUPDATE_MSG: u32 = 0x031D;
 const WM_DEVICECHANGE_MSG: u32 = 0x0219;
 const DBT_DEVICEARRIVAL: usize = 0x8000;
 const DBT_DEVICEREMOVECOMPLETE: usize = 0x8004;
@@ -123,6 +127,22 @@ fn get_cursor_screen_pt() -> POINT {
         let _ = GetCursorPos(&mut pt);
     }
     pt
+}
+
+fn capture_mouse_if_needed(hwnd: HWND, should_capture: bool) {
+    if should_capture && !hwnd.is_invalid() {
+        unsafe {
+            let _ = SetCapture(hwnd);
+        }
+    }
+}
+
+fn release_mouse_capture_if_owned(hwnd: HWND) {
+    if !hwnd.is_invalid() && unsafe { GetCapture() } == hwnd {
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+    }
 }
 
 fn client_dip_to_screen_pt(hwnd: HWND, x_dip: f32, y_dip: f32, dpi: u32) -> POINT {
@@ -544,6 +564,8 @@ struct WindowModel {
     hover_cursor_resize: bool,
     pending_item_drag: Option<PendingItemDrag>,
     pending_rename_after_scan: Option<(u64, String)>,
+    renaming_item_name: Option<String>,
+    can_paste: bool,
     typeahead_buf: String,
     typeahead_last_at: Instant,
     last_prefetch_key: Option<(u64, usize, usize, ViewMode, u32)>,
@@ -605,6 +627,8 @@ impl WindowModel {
             hover_cursor_resize: false,
             pending_item_drag: None,
             pending_rename_after_scan: None,
+            renaming_item_name: None,
+            can_paste: has_clipboard_paths(),
             typeahead_buf: String::new(),
             typeahead_last_at: Instant::now(),
             last_prefetch_key: None,
@@ -721,7 +745,7 @@ impl WindowModel {
     }
 
     fn sync_ui_from_active_tab(&mut self) {
-        let can_paste = read_paths_from_clipboard().is_some();
+        let can_paste = self.can_paste;
         let show_ext = self.shared.borrow().config.show_extensions;
         let show_details = self.show_details_pane;
 
@@ -779,6 +803,21 @@ impl WindowModel {
         self.viewport.show_extensions = show_ext;
         self.viewport.set_layout(self.layout.viewport, view_mode);
         self.viewport.clamp_scroll(item_count);
+        self.active_tab_mut().scroll_offset = self.viewport.scroll_offset;
+
+        if show_details {
+            let is_home = Self::is_home_or_this_pc(&loc);
+            let idx = self.tab_bar.active_idx;
+            let tab = &self.tab_bar.tabs[idx];
+            let content = DetailsPaneState::build_content(
+                &loc,
+                &tab.snapshot,
+                &tab.view_indices,
+                &tab.selection,
+                is_home.then_some(&self.home_view),
+            );
+            self.details_pane.sync_content_height(content.fields.len());
+        }
 
         self.nav_bar.sync_from_tab(&self.tab_bar.tabs[self.tab_bar.active_idx]);
         self.nav_bar.progress = if loading { Some(0.45) } else { None };
@@ -883,7 +922,18 @@ impl WindowModel {
     }
 
     fn start_load_for_tab(&mut self, tab_idx: usize, preserve_selection: bool) {
-        self.close_inline_edit();
+        self.start_load_for_tab_with_scroll(tab_idx, preserve_selection, preserve_selection);
+    }
+
+    fn start_load_for_tab_with_scroll(
+        &mut self,
+        tab_idx: usize,
+        preserve_selection: bool,
+        preserve_scroll: bool,
+    ) {
+        if !preserve_selection && tab_idx == self.tab_bar.active_idx {
+            self.close_inline_edit();
+        }
         self.last_prefetch_key = None;
 
         if preserve_selection {
@@ -894,15 +944,20 @@ impl WindowModel {
                 .filter_map(|&vi| tab.view_indices.get(vi))
                 .map(|&ei| tab.snapshot.name_str(ei as usize).to_string())
                 .collect();
+            self.tab_extras[tab_idx].pending_select_names = Some(names);
+        } else {
+            self.tab_extras[tab_idx].pending_select_names = None;
+        }
+
+        if preserve_scroll {
             let scroll = if tab_idx == self.tab_bar.active_idx {
                 self.viewport.scroll_offset
             } else {
-                tab.scroll_offset
+                self.tab_bar.tabs[tab_idx].scroll_offset
             };
-            self.tab_extras[tab_idx].pending_select_names = Some(names);
+            self.tab_bar.tabs[tab_idx].scroll_offset = scroll;
             self.tab_extras[tab_idx].pending_scroll = Some(scroll);
         } else {
-            self.tab_extras[tab_idx].pending_select_names = None;
             self.tab_extras[tab_idx].pending_scroll = None;
         }
 
@@ -1177,6 +1232,7 @@ impl WindowModel {
             return;
         };
         self.viewport.ensure_visible(view_idx, self.active_tab().view_indices.len());
+        self.save_active_scroll();
         let name = self.active_tab().snapshot.name_str(entry_idx as usize).to_string();
         let is_dir = self
             .active_tab()
@@ -1200,6 +1256,7 @@ impl WindowModel {
             )
             .is_ok()
         {
+            self.renaming_item_name = Some(name);
             self.nav_bar.address_editing = false;
             self.nav_bar.search_editing = false;
             self.invalidate();
@@ -1210,8 +1267,41 @@ impl WindowModel {
         if self.inline_edit.is_open() {
             self.inline_edit.close();
         }
+        self.renaming_item_name = None;
         self.nav_bar.address_editing = false;
         self.nav_bar.search_editing = false;
+    }
+
+    fn has_active_drag(&self) -> bool {
+        self.dragging_nav_splitter
+            || self.dragging_details_splitter
+            || self.dragging_tab
+            || self.viewport.is_resizing_column()
+            || self.viewport.is_marquee_active()
+            || self.viewport.scrollbar.dragging
+            || self.nav_pane.scrollbar.dragging
+            || self.home_view.scrollbar.dragging
+            || self.details_pane.scrollbar.dragging
+            || self.pending_item_drag.is_some()
+    }
+
+    fn cancel_active_drags(&mut self) {
+        self.dragging_nav_splitter = false;
+        self.dragging_details_splitter = false;
+        self.dragging_tab = false;
+        self.tab_bar.end_drag();
+        self.viewport.end_column_resize();
+        self.viewport.end_marquee();
+        self.viewport.scrollbar.on_mouse_up();
+        self.nav_pane.on_mouse_up();
+        self.home_view.on_mouse_up();
+        self.details_pane.on_mouse_up();
+        self.pending_item_drag = None;
+        self.tab_bar.pressed = None;
+        self.nav_bar.pressed = None;
+        self.command_bar.pressed = None;
+        self.status_bar.pressed = None;
+        self.hover_cursor_resize = false;
     }
 
     fn start_search(&mut self, query_raw: String) {
@@ -1660,460 +1750,15 @@ struct ExplorerWindowHandler {
     model: Rc<RefCell<WindowModel>>,
 }
 
-impl WindowEventHandler for ExplorerWindowHandler {
-    fn on_paint(&mut self, ctx: &mut PaintContext<'_>) {
-        let Ok(mut m) = self.model.try_borrow_mut() else {
-            return;
-        };
-        m.hwnd = ctx.hwnd;
-        m.dpi = ctx.dpi;
-        m.theme = *ctx.theme;
-
-        let layout = LayoutMetrics::compute(
-            ctx.layout.width_dip,
-            ctx.layout.height_dip,
-            m.nav_width_dip,
-            m.details_width_dip,
-            m.show_details_pane,
-        );
-        if m.layout != layout {
-            m.layout = layout;
-            m.recompute_all_layouts();
-        }
-
-        // Paint workspace pane backgrounds & hairline separators using our up-to-date layout
-        // (supports immediate live splitter drag and Details Pane toggle).
-        ctx.rt.fill_rect(layout.nav_pane, ctx.theme.surface_secondary);
-        ctx.rt.fill_rect(layout.nav_splitter, ctx.theme.surface_secondary);
-        ctx.rt.fill_rect(layout.viewport, ctx.theme.surface_base);
-        if layout.details_pane.width > 0.0 {
-            ctx.rt.fill_rect(layout.details_splitter, ctx.theme.surface_secondary);
-            ctx.rt.fill_rect(layout.details_pane, ctx.theme.surface_secondary);
-        }
-        ctx.rt.fill_rect(layout.status_bar, ctx.theme.surface_secondary);
-        ctx.rt.draw_line(
-            0.0,
-            layout.command_bar.bottom(),
-            layout.width_dip,
-            layout.command_bar.bottom(),
-            ctx.theme.border_hairline,
-            1.0,
-        );
-        ctx.rt.draw_line(
-            layout.nav_splitter.x,
-            layout.nav_splitter.y,
-            layout.nav_splitter.x,
-            layout.nav_splitter.bottom(),
-            ctx.theme.border_hairline,
-            1.0,
-        );
-        if layout.details_pane.width > 0.0 {
-            ctx.rt.draw_line(
-                layout.details_splitter.x,
-                layout.details_splitter.y,
-                layout.details_splitter.x,
-                layout.details_splitter.bottom(),
-                ctx.theme.border_hairline,
-                1.0,
-            );
-        }
-        ctx.rt.draw_line(
-            0.0,
-            layout.status_bar.y,
-            layout.width_dip,
-            layout.status_bar.y,
-            ctx.theme.border_hairline,
-            1.0,
-        );
-
-        // Tier 1: Tab bar
-        m.tab_bar
-            .render(ctx.rt, ctx.graphics, ctx.theme, layout.tab_strip);
-
-        // Tier 2: Nav bar
-        m.nav_bar.render(ctx.rt, ctx.graphics, ctx.theme, &layout);
-
-        // Tier 3: Command bar
-        m.command_bar
-            .render(ctx.rt, ctx.graphics, ctx.theme, layout.command_bar);
-
-        // Left Nav Pane
-        let active_loc = m.active_tab().location.clone();
-        m.nav_pane
-            .render(ctx.rt, ctx.graphics, ctx.theme, &active_loc);
-
-        // Content Viewport or Home/ThisPC
-        if WindowModel::is_home_or_this_pc(&active_loc) {
-            m.home_view.render(ctx.rt, ctx.graphics, ctx.theme);
-        } else {
-            let icon_cache = Arc::clone(&m.shared.borrow().icon_cache);
-            let focused = m.window_focused;
-            let dpi = ctx.dpi;
-            let base_dir = match active_loc {
-                Location::Path(ref p) => Some(p.clone()),
-                _ => None,
-            };
-            let idx = m.tab_bar.active_idx;
-            let ModelParts {
-                tab_bar,
-                viewport,
-                details_pane,
-                status_bar,
-                inline_edit,
-                ..
-            } = split_model(&mut m);
-            let tab = &tab_bar.tabs[idx];
-            viewport.render(
-                ctx.rt,
-                ctx.graphics,
-                ctx.theme,
-                &tab.snapshot,
-                &tab.view_indices,
-                &tab.selection,
-                base_dir.as_deref(),
-                &icon_cache,
-                dpi,
-                focused,
-            );
-            if layout.details_pane.width > 0.0 {
-                details_pane.render(
-                    ctx.rt,
-                    ctx.graphics,
-                    ctx.theme,
-                    &tab.location,
-                    &tab.snapshot,
-                    &tab.view_indices,
-                    &tab.selection,
-                    base_dir.as_deref(),
-                    &icon_cache,
-                    dpi,
-                );
-            }
-            status_bar.render(ctx.rt, ctx.graphics, ctx.theme, layout.status_bar);
-            inline_edit.render_validation_tooltip(ctx.rt, ctx.graphics, ctx.theme);
-            return;
-        }
-
-        // Details pane + Status bar for Home/ThisPC
-        if layout.details_pane.width > 0.0 {
-            let icon_cache = Arc::clone(&m.shared.borrow().icon_cache);
-            let idx = m.tab_bar.active_idx;
-            let ModelParts {
-                tab_bar,
-                details_pane,
-                ..
-            } = split_model(&mut m);
-            let tab = &tab_bar.tabs[idx];
-            details_pane.render(
-                ctx.rt,
-                ctx.graphics,
-                ctx.theme,
-                &tab.location,
-                &tab.snapshot,
-                &tab.view_indices,
-                &tab.selection,
-                None,
-                &icon_cache,
-                ctx.dpi,
-            );
-        }
-        m.status_bar
-            .render(ctx.rt, ctx.graphics, ctx.theme, layout.status_bar);
-        m.inline_edit
-            .render_validation_tooltip(ctx.rt, ctx.graphics, ctx.theme);
-    }
-
-    fn on_resize(&mut self, layout: &LayoutMetrics, dpi: u32) {
-        let Ok(mut m) = self.model.try_borrow_mut() else {
-            return;
-        };
-        m.dpi = dpi;
-        m.layout = LayoutMetrics::compute(
-            layout.width_dip,
-            layout.height_dip,
-            m.nav_width_dip,
-            m.details_width_dip,
-            m.show_details_pane,
-        );
-        m.recompute_all_layouts();
-        m.trigger_visible_thumbnails_if_needed();
-        m.invalidate();
-    }
-
-    fn on_dpi_changed(&mut self, dpi: u32, layout: &LayoutMetrics) {
-        let Ok(mut m) = self.model.try_borrow_mut() else {
-            return;
-        };
-        m.dpi = dpi;
-        m.layout = LayoutMetrics::compute(
-            layout.width_dip,
-            layout.height_dip,
-            m.nav_width_dip,
-            m.details_width_dip,
-            m.show_details_pane,
-        );
-        m.last_prefetch_key = None;
-        m.recompute_all_layouts();
-        m.trigger_visible_thumbnails_if_needed();
-    }
-
-    fn on_theme_changed(&mut self, theme: &ThemeTokens) {
-        let Ok(mut m) = self.model.try_borrow_mut() else {
-            return;
-        };
-        m.theme = *theme;
-        m.inline_edit.apply_theme(*theme);
-    }
-
-    fn interactive_tab_rects(&self) -> Vec<Rect> {
-        self.model
-            .try_borrow()
-            .map(|m| m.tab_bar.interactive_rects())
-            .unwrap_or_default()
-    }
-
-    fn on_mouse_move(&mut self, x_dip: f32, y_dip: f32, _modifiers: u32) -> bool {
-        let Ok(mut m) = self.model.try_borrow_mut() else {
-            return false;
-        };
-        let mut dirty = false;
-
-        if m.dragging_nav_splitter {
-            let max_w = (m.layout.width_dip * 0.45).clamp(NAV_MIN_WIDTH_DIP, NAV_MAX_WIDTH_DIP);
-            m.nav_width_dip = x_dip.clamp(NAV_MIN_WIDTH_DIP, max_w);
-            m.layout = LayoutMetrics::compute(
-                m.layout.width_dip,
-                m.layout.height_dip,
-                m.nav_width_dip,
-                m.details_width_dip,
-                m.show_details_pane,
-            );
-            m.recompute_all_layouts();
-            m.hover_cursor_resize = true;
-            return true;
-        }
-        if m.dragging_details_splitter {
-            let max_w = (m.layout.width_dip * 0.45).clamp(DETAILS_MIN_WIDTH_DIP, DETAILS_MAX_WIDTH_DIP);
-            m.details_width_dip = (m.layout.width_dip - x_dip).clamp(DETAILS_MIN_WIDTH_DIP, max_w);
-            m.layout = LayoutMetrics::compute(
-                m.layout.width_dip,
-                m.layout.height_dip,
-                m.nav_width_dip,
-                m.details_width_dip,
-                m.show_details_pane,
-            );
-            m.recompute_all_layouts();
-            m.hover_cursor_resize = true;
-            return true;
-        }
-
-        // Tab drag
-        let screen_pt = get_cursor_screen_pt();
-        match m.tab_bar.update_drag(x_dip, y_dip, screen_pt) {
-            TabDragAction::Reordered { from, to } => {
-                m.tab_extras.swap(from, to);
-                dirty = true;
-            }
-            TabDragAction::TearOff(tab_idx, pt) => {
-                m.shared.borrow().push_cmd(
-                    ControllerCmd::TearOffTab {
-                        source_hwnd: m.hwnd,
-                        tab_idx,
-                        screen_pt: pt,
-                    },
-                    Some(m.hwnd),
-                );
-                dirty = true;
-            }
-            TabDragAction::None => {}
-        }
-
-        // Column resize in viewport
-        if m.viewport.is_resizing_column() && m.viewport.update_column_resize(x_dip) {
-            m.hover_cursor_resize = true;
-            return true;
-        }
-
-        // Marquee drag in viewport
-        if m.viewport.is_marquee_active() {
-            let idx = m.tab_bar.active_idx;
-            let ModelParts {
-                tab_bar, viewport, ..
-            } = split_model(&mut m);
-            let tab = &mut tab_bar.tabs[idx];
-            viewport.update_marquee(x_dip, y_dip, tab.view_indices.len(), &mut tab.selection);
-            m.sync_ui_from_active_tab();
-            return true;
-        }
-
-        // Pending item drag -> StartDragDrop
-        if let Some(pending) = m.pending_item_drag {
-            if !pending.started {
-                let dx = x_dip - pending.start_x_dip;
-                let dy = y_dip - pending.start_y_dip;
-                if dx * dx + dy * dy >= DRAG_START_THRESHOLD_DIP * DRAG_START_THRESHOLD_DIP {
-                    m.pending_item_drag = None;
-                    let paths = m.selected_filesystem_paths();
-                    if !paths.is_empty() {
-                        m.shared.borrow().push_cmd(
-                            ControllerCmd::StartDragDrop {
-                                hwnd: m.hwnd,
-                                paths,
-                            },
-                            Some(m.hwnd),
-                        );
-                    }
-                }
-            }
-        }
-
-        // Scrollbar drag in viewport
-        if m.viewport.scrollbar.dragging {
-            let item_count = m.active_tab().view_indices.len();
-            let body = m.viewport.body_rect();
-            let content_h = m.viewport.content_height(item_count);
-            let cur_scroll = m.viewport.scroll_offset;
-            let (_, next_s) = m.viewport.scrollbar.on_mouse_move(
-                body,
-                x_dip,
-                y_dip,
-                content_h,
-                body.height,
-                cur_scroll,
-            );
-            if let Some(s) = next_s {
-                m.viewport.scroll_offset = s;
-                m.trigger_visible_thumbnails_if_needed();
-                return true;
-            }
-        }
-
-        // Hover states across regions
-        let next_tab_hover = if m.layout.tab_strip.contains(x_dip, y_dip) {
-            Some(m.tab_bar.hit_test(x_dip, y_dip))
-        } else {
-            None
-        };
-        if m.tab_bar.hovered != next_tab_hover {
-            m.tab_bar.hovered = next_tab_hover;
-            dirty = true;
-        }
-
-        let next_nav_hover = if m.layout.nav_bar.contains(x_dip, y_dip) {
-            m.nav_bar.hit_test(x_dip, y_dip)
-        } else {
-            None
-        };
-        if m.nav_bar.hovered != next_nav_hover {
-            m.nav_bar.hovered = next_nav_hover;
-            dirty = true;
-        }
-
-        let next_cmd_hover = if m.layout.command_bar.contains(x_dip, y_dip) {
-            m.command_bar.hit_test(x_dip, y_dip)
-        } else {
-            None
-        };
-        if m.command_bar.hovered != next_cmd_hover {
-            m.command_bar.hovered = next_cmd_hover;
-            dirty = true;
-        }
-
-        let next_status_hover = if m.layout.status_bar.contains(x_dip, y_dip) {
-            m.status_bar.hit_test(x_dip, y_dip)
-        } else {
-            None
-        };
-        if m.status_bar.hovered != next_status_hover {
-            m.status_bar.hovered = next_status_hover;
-            dirty = true;
-        }
-
-        if m.nav_pane.on_mouse_move(x_dip, y_dip) {
-            dirty = true;
-        }
-        if m.layout.details_pane.width > 0.0 && m.details_pane.on_mouse_move(x_dip, y_dip) {
-            dirty = true;
-        }
-
-        let is_home = WindowModel::is_home_or_this_pc(&m.active_tab().location);
-        let mut resize_cursor = m.layout.nav_splitter.contains(x_dip, y_dip)
-            || (m.layout.details_pane.width > 0.0 && m.layout.details_splitter.contains(x_dip, y_dip));
-
-        if is_home {
-            if m.home_view.on_mouse_move(x_dip, y_dip) {
-                dirty = true;
-            }
-        } else {
-            let item_count = m.active_tab().view_indices.len();
-            let body = m.viewport.body_rect();
-            let content_h = m.viewport.content_height(item_count);
-            let cur_scroll = m.viewport.scroll_offset;
-            let (sb_chg, _) = m.viewport.scrollbar.on_mouse_move(
-                body,
-                x_dip,
-                y_dip,
-                content_h,
-                body.height,
-                cur_scroll,
-            );
-            if sb_chg {
-                dirty = true;
-            }
-
-            let hit = m.viewport.hit_test(x_dip, y_dip, item_count);
-            let (nh_idx, nh_hdr, nh_div) = match hit {
-                Some(ViewportHit::Item(i)) => (Some(i), None, None),
-                Some(ViewportHit::ColumnHeader(i)) => (None, Some(i), None),
-                Some(ViewportHit::ColumnDivider(i)) => {
-                    resize_cursor = true;
-                    (None, None, Some(i))
-                }
-                _ => (None, None, None),
-            };
-            if m.viewport.hovered_idx != nh_idx
-                || m.viewport.hovered_header != nh_hdr
-                || m.viewport.hovered_divider != nh_div
-            {
-                m.viewport.hovered_idx = nh_idx;
-                m.viewport.hovered_header = nh_hdr;
-                m.viewport.hovered_divider = nh_div;
-                dirty = true;
-            }
-        }
-
-        m.hover_cursor_resize = resize_cursor;
-        dirty
-    }
-
-    fn on_mouse_leave(&mut self) {
-        let Ok(mut m) = self.model.try_borrow_mut() else {
-            return;
-        };
-        m.tab_bar.hovered = None;
-        m.nav_bar.hovered = None;
-        m.command_bar.hovered = None;
-        m.status_bar.hovered = None;
-        m.nav_pane.on_mouse_leave();
-        m.home_view.on_mouse_leave();
-        m.viewport.hovered_idx = None;
-        m.viewport.hovered_header = None;
-        m.viewport.hovered_divider = None;
-        m.viewport.scrollbar.hovered = false;
-        m.hover_cursor_resize = false;
-    }
-
-    fn on_mouse_down(
-        &mut self,
+impl ExplorerWindowHandler {
+    fn handle_mouse_down(
+        m: &mut WindowModel,
         button: MouseButton,
         x_dip: f32,
         y_dip: f32,
         modifiers: u32,
         click_count: u32,
     ) -> bool {
-        let Ok(mut m) = self.model.try_borrow_mut() else {
-            return false;
-        };
         unsafe {
             let _ = SetFocus(Some(m.hwnd));
         }
@@ -2248,7 +1893,7 @@ impl WindowEventHandler for ExplorerWindowHandler {
                             let idx = m.tab_bar.active_idx;
                             let ModelParts {
                                 tab_bar, viewport, ..
-                            } = split_model(&mut m);
+                            } = split_model(m);
                             viewport.click_item(view_idx, false, false, &mut tab_bar.tabs[idx].selection);
                             m.sync_ui_from_active_tab();
                         }
@@ -2563,6 +2208,7 @@ impl WindowEventHandler for ExplorerWindowHandler {
                         cur_scroll,
                     ) {
                         m.viewport.scroll_offset = next_s;
+                        m.save_active_scroll();
                         m.trigger_visible_thumbnails_if_needed();
                     }
                     return true;
@@ -2582,7 +2228,7 @@ impl WindowEventHandler for ExplorerWindowHandler {
                         let idx = m.tab_bar.active_idx;
                         let ModelParts {
                             tab_bar, viewport, ..
-                        } = split_model(&mut m);
+                        } = split_model(m);
                         viewport.click_item(view_idx, false, false, &mut tab_bar.tabs[idx].selection);
                         m.activate_selected_item();
                         return true;
@@ -2603,7 +2249,7 @@ impl WindowEventHandler for ExplorerWindowHandler {
                         let idx = m.tab_bar.active_idx;
                         let ModelParts {
                             tab_bar, viewport, ..
-                        } = split_model(&mut m);
+                        } = split_model(m);
                         viewport.click_item(view_idx, ctrl, shift, &mut tab_bar.tabs[idx].selection);
                         m.sync_ui_from_active_tab();
                         if is_fs {
@@ -2625,7 +2271,7 @@ impl WindowEventHandler for ExplorerWindowHandler {
                     let idx = m.tab_bar.active_idx;
                     let ModelParts {
                         tab_bar, viewport, ..
-                    } = split_model(&mut m);
+                    } = split_model(m);
                     viewport.begin_marquee(x_dip, y_dip, ctrl, &tab_bar.tabs[idx].selection);
                     m.sync_ui_from_active_tab();
                     return true;
@@ -2635,6 +2281,481 @@ impl WindowEventHandler for ExplorerWindowHandler {
         }
 
         false
+    }
+}
+
+impl WindowEventHandler for ExplorerWindowHandler {
+    fn on_paint(&mut self, ctx: &mut PaintContext<'_>) {
+        let Ok(mut m) = self.model.try_borrow_mut() else {
+            return;
+        };
+        m.hwnd = ctx.hwnd;
+        m.dpi = ctx.dpi;
+        m.theme = *ctx.theme;
+
+        let layout = LayoutMetrics::compute(
+            ctx.layout.width_dip,
+            ctx.layout.height_dip,
+            m.nav_width_dip,
+            m.details_width_dip,
+            m.show_details_pane,
+        );
+        if m.layout != layout {
+            m.layout = layout;
+            m.recompute_all_layouts();
+        }
+
+        // Paint workspace pane backgrounds & hairline separators using our up-to-date layout
+        // (supports immediate live splitter drag and Details Pane toggle).
+        ctx.rt.fill_rect(layout.nav_pane, ctx.theme.surface_secondary);
+        ctx.rt.fill_rect(layout.nav_splitter, ctx.theme.surface_secondary);
+        ctx.rt.fill_rect(layout.viewport, ctx.theme.surface_base);
+        if layout.details_pane.width > 0.0 {
+            ctx.rt.fill_rect(layout.details_splitter, ctx.theme.surface_secondary);
+            ctx.rt.fill_rect(layout.details_pane, ctx.theme.surface_secondary);
+        }
+        ctx.rt.fill_rect(layout.status_bar, ctx.theme.surface_secondary);
+        ctx.rt.draw_line(
+            0.0,
+            layout.command_bar.bottom(),
+            layout.width_dip,
+            layout.command_bar.bottom(),
+            ctx.theme.border_hairline,
+            1.0,
+        );
+        ctx.rt.draw_line(
+            layout.nav_splitter.x,
+            layout.nav_splitter.y,
+            layout.nav_splitter.x,
+            layout.nav_splitter.bottom(),
+            ctx.theme.border_hairline,
+            1.0,
+        );
+        if layout.details_pane.width > 0.0 {
+            ctx.rt.draw_line(
+                layout.details_splitter.x,
+                layout.details_splitter.y,
+                layout.details_splitter.x,
+                layout.details_splitter.bottom(),
+                ctx.theme.border_hairline,
+                1.0,
+            );
+        }
+        ctx.rt.draw_line(
+            0.0,
+            layout.status_bar.y,
+            layout.width_dip,
+            layout.status_bar.y,
+            ctx.theme.border_hairline,
+            1.0,
+        );
+
+        // Tier 1: Tab bar
+        m.tab_bar
+            .render(ctx.rt, ctx.graphics, ctx.theme, layout.tab_strip);
+
+        // Tier 2: Nav bar
+        m.nav_bar.render(ctx.rt, ctx.graphics, ctx.theme, &layout);
+
+        // Tier 3: Command bar
+        m.command_bar
+            .render(ctx.rt, ctx.graphics, ctx.theme, layout.command_bar);
+
+        // Left Nav Pane
+        let active_loc = m.active_tab().location.clone();
+        m.nav_pane
+            .render(ctx.rt, ctx.graphics, ctx.theme, &active_loc);
+
+        // Content Viewport or Home/ThisPC
+        if WindowModel::is_home_or_this_pc(&active_loc) {
+            m.home_view.render(ctx.rt, ctx.graphics, ctx.theme);
+        } else {
+            let icon_cache = Arc::clone(&m.shared.borrow().icon_cache);
+            let focused = m.window_focused;
+            let dpi = ctx.dpi;
+            let base_dir = match active_loc {
+                Location::Path(ref p) => Some(p.clone()),
+                _ => None,
+            };
+            let idx = m.tab_bar.active_idx;
+            let ModelParts {
+                tab_bar,
+                viewport,
+                details_pane,
+                status_bar,
+                inline_edit,
+                ..
+            } = split_model(&mut m);
+            let tab = &tab_bar.tabs[idx];
+            viewport.render(
+                ctx.rt,
+                ctx.graphics,
+                ctx.theme,
+                &tab.snapshot,
+                &tab.view_indices,
+                &tab.selection,
+                base_dir.as_deref(),
+                &icon_cache,
+                dpi,
+                focused,
+            );
+            if layout.details_pane.width > 0.0 {
+                details_pane.render(
+                    ctx.rt,
+                    ctx.graphics,
+                    ctx.theme,
+                    &tab.location,
+                    &tab.snapshot,
+                    &tab.view_indices,
+                    &tab.selection,
+                    base_dir.as_deref(),
+                    &icon_cache,
+                    dpi,
+                    None,
+                );
+            }
+            status_bar.render(ctx.rt, ctx.graphics, ctx.theme, layout.status_bar);
+            inline_edit.render_validation_tooltip(ctx.rt, ctx.graphics, ctx.theme);
+            return;
+        }
+
+        // Details pane + Status bar for Home/ThisPC
+        if layout.details_pane.width > 0.0 {
+            let icon_cache = Arc::clone(&m.shared.borrow().icon_cache);
+            let idx = m.tab_bar.active_idx;
+            let ModelParts {
+                tab_bar,
+                home_view,
+                details_pane,
+                ..
+            } = split_model(&mut m);
+            let tab = &tab_bar.tabs[idx];
+            details_pane.render(
+                ctx.rt,
+                ctx.graphics,
+                ctx.theme,
+                &tab.location,
+                &tab.snapshot,
+                &tab.view_indices,
+                &tab.selection,
+                None,
+                &icon_cache,
+                ctx.dpi,
+                Some(home_view),
+            );
+        }
+        m.status_bar
+            .render(ctx.rt, ctx.graphics, ctx.theme, layout.status_bar);
+        m.inline_edit
+            .render_validation_tooltip(ctx.rt, ctx.graphics, ctx.theme);
+    }
+
+    fn on_resize(&mut self, layout: &LayoutMetrics, dpi: u32) {
+        let Ok(mut m) = self.model.try_borrow_mut() else {
+            return;
+        };
+        m.dpi = dpi;
+        m.layout = LayoutMetrics::compute(
+            layout.width_dip,
+            layout.height_dip,
+            m.nav_width_dip,
+            m.details_width_dip,
+            m.show_details_pane,
+        );
+        m.recompute_all_layouts();
+        m.trigger_visible_thumbnails_if_needed();
+        m.invalidate();
+    }
+
+    fn on_dpi_changed(&mut self, dpi: u32, layout: &LayoutMetrics) {
+        let Ok(mut m) = self.model.try_borrow_mut() else {
+            return;
+        };
+        m.dpi = dpi;
+        m.layout = LayoutMetrics::compute(
+            layout.width_dip,
+            layout.height_dip,
+            m.nav_width_dip,
+            m.details_width_dip,
+            m.show_details_pane,
+        );
+        m.last_prefetch_key = None;
+        m.recompute_all_layouts();
+        m.trigger_visible_thumbnails_if_needed();
+    }
+
+    fn on_theme_changed(&mut self, theme: &ThemeTokens) {
+        let Ok(mut m) = self.model.try_borrow_mut() else {
+            return;
+        };
+        m.theme = *theme;
+        m.inline_edit.apply_theme(*theme);
+    }
+
+    fn interactive_tab_rects(&self) -> Vec<Rect> {
+        self.model
+            .try_borrow()
+            .map(|m| m.tab_bar.interactive_rects())
+            .unwrap_or_default()
+    }
+
+    fn on_mouse_move(&mut self, x_dip: f32, y_dip: f32, _modifiers: u32) -> bool {
+        let Ok(mut m) = self.model.try_borrow_mut() else {
+            return false;
+        };
+        let mut dirty = false;
+
+        if m.dragging_nav_splitter {
+            let max_w = (m.layout.width_dip * 0.45).clamp(NAV_MIN_WIDTH_DIP, NAV_MAX_WIDTH_DIP);
+            m.nav_width_dip = x_dip.clamp(NAV_MIN_WIDTH_DIP, max_w);
+            m.layout = LayoutMetrics::compute(
+                m.layout.width_dip,
+                m.layout.height_dip,
+                m.nav_width_dip,
+                m.details_width_dip,
+                m.show_details_pane,
+            );
+            m.recompute_all_layouts();
+            m.hover_cursor_resize = true;
+            return true;
+        }
+        if m.dragging_details_splitter {
+            let max_w = (m.layout.width_dip * 0.45).clamp(DETAILS_MIN_WIDTH_DIP, DETAILS_MAX_WIDTH_DIP);
+            m.details_width_dip = (m.layout.width_dip - x_dip).clamp(DETAILS_MIN_WIDTH_DIP, max_w);
+            m.layout = LayoutMetrics::compute(
+                m.layout.width_dip,
+                m.layout.height_dip,
+                m.nav_width_dip,
+                m.details_width_dip,
+                m.show_details_pane,
+            );
+            m.recompute_all_layouts();
+            m.hover_cursor_resize = true;
+            return true;
+        }
+
+        // Tab drag
+        let screen_pt = get_cursor_screen_pt();
+        match m.tab_bar.update_drag(x_dip, y_dip, screen_pt) {
+            TabDragAction::Reordered { from, to } => {
+                m.tab_extras.swap(from, to);
+                dirty = true;
+            }
+            TabDragAction::TearOff(tab_idx, pt) => {
+                m.shared.borrow().push_cmd(
+                    ControllerCmd::TearOffTab {
+                        source_hwnd: m.hwnd,
+                        tab_idx,
+                        screen_pt: pt,
+                    },
+                    Some(m.hwnd),
+                );
+                dirty = true;
+            }
+            TabDragAction::None => {}
+        }
+
+        // Column resize in viewport
+        if m.viewport.is_resizing_column() && m.viewport.update_column_resize(x_dip) {
+            m.hover_cursor_resize = true;
+            return true;
+        }
+
+        // Marquee drag in viewport
+        if m.viewport.is_marquee_active() {
+            let idx = m.tab_bar.active_idx;
+            let ModelParts {
+                tab_bar, viewport, ..
+            } = split_model(&mut m);
+            let tab = &mut tab_bar.tabs[idx];
+            viewport.update_marquee(x_dip, y_dip, tab.view_indices.len(), &mut tab.selection);
+            m.sync_ui_from_active_tab();
+            return true;
+        }
+
+        // Pending item drag -> StartDragDrop
+        if let Some(pending) = m.pending_item_drag {
+            if !pending.started {
+                let dx = x_dip - pending.start_x_dip;
+                let dy = y_dip - pending.start_y_dip;
+                if dx * dx + dy * dy >= DRAG_START_THRESHOLD_DIP * DRAG_START_THRESHOLD_DIP {
+                    m.pending_item_drag = None;
+                    let paths = m.selected_filesystem_paths();
+                    if !paths.is_empty() {
+                        m.shared.borrow().push_cmd(
+                            ControllerCmd::StartDragDrop {
+                                hwnd: m.hwnd,
+                                paths,
+                            },
+                            Some(m.hwnd),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Scrollbar drag in viewport
+        if m.viewport.scrollbar.dragging {
+            let item_count = m.active_tab().view_indices.len();
+            let body = m.viewport.body_rect();
+            let content_h = m.viewport.content_height(item_count);
+            let cur_scroll = m.viewport.scroll_offset;
+            let (_, next_s) = m.viewport.scrollbar.on_mouse_move(
+                body,
+                x_dip,
+                y_dip,
+                content_h,
+                body.height,
+                cur_scroll,
+            );
+            if let Some(s) = next_s {
+                m.viewport.scroll_offset = s;
+                m.save_active_scroll();
+                m.trigger_visible_thumbnails_if_needed();
+                return true;
+            }
+        }
+
+        // Hover states across regions
+        let next_tab_hover = if m.layout.tab_strip.contains(x_dip, y_dip) {
+            Some(m.tab_bar.hit_test(x_dip, y_dip))
+        } else {
+            None
+        };
+        if m.tab_bar.hovered != next_tab_hover {
+            m.tab_bar.hovered = next_tab_hover;
+            dirty = true;
+        }
+
+        let next_nav_hover = if m.layout.nav_bar.contains(x_dip, y_dip) {
+            m.nav_bar.hit_test(x_dip, y_dip)
+        } else {
+            None
+        };
+        if m.nav_bar.hovered != next_nav_hover {
+            m.nav_bar.hovered = next_nav_hover;
+            dirty = true;
+        }
+
+        let next_cmd_hover = if m.layout.command_bar.contains(x_dip, y_dip) {
+            m.command_bar.hit_test(x_dip, y_dip)
+        } else {
+            None
+        };
+        if m.command_bar.hovered != next_cmd_hover {
+            m.command_bar.hovered = next_cmd_hover;
+            dirty = true;
+        }
+
+        let next_status_hover = if m.layout.status_bar.contains(x_dip, y_dip) {
+            m.status_bar.hit_test(x_dip, y_dip)
+        } else {
+            None
+        };
+        if m.status_bar.hovered != next_status_hover {
+            m.status_bar.hovered = next_status_hover;
+            dirty = true;
+        }
+
+        if m.nav_pane.on_mouse_move(x_dip, y_dip) {
+            dirty = true;
+        }
+        if m.layout.details_pane.width > 0.0 && m.details_pane.on_mouse_move(x_dip, y_dip) {
+            dirty = true;
+        }
+
+        let is_home = WindowModel::is_home_or_this_pc(&m.active_tab().location);
+        let mut resize_cursor = m.layout.nav_splitter.contains(x_dip, y_dip)
+            || (m.layout.details_pane.width > 0.0 && m.layout.details_splitter.contains(x_dip, y_dip));
+
+        if is_home {
+            if m.home_view.on_mouse_move(x_dip, y_dip) {
+                dirty = true;
+            }
+        } else {
+            let item_count = m.active_tab().view_indices.len();
+            let body = m.viewport.body_rect();
+            let content_h = m.viewport.content_height(item_count);
+            let cur_scroll = m.viewport.scroll_offset;
+            let (sb_chg, _) = m.viewport.scrollbar.on_mouse_move(
+                body,
+                x_dip,
+                y_dip,
+                content_h,
+                body.height,
+                cur_scroll,
+            );
+            if sb_chg {
+                dirty = true;
+            }
+
+            let hit = m.viewport.hit_test(x_dip, y_dip, item_count);
+            let (nh_idx, nh_hdr, nh_div) = match hit {
+                Some(ViewportHit::Item(i)) => (Some(i), None, None),
+                Some(ViewportHit::ColumnHeader(i)) => (None, Some(i), None),
+                Some(ViewportHit::ColumnDivider(i)) => {
+                    resize_cursor = true;
+                    (None, None, Some(i))
+                }
+                _ => (None, None, None),
+            };
+            if m.viewport.hovered_idx != nh_idx
+                || m.viewport.hovered_header != nh_hdr
+                || m.viewport.hovered_divider != nh_div
+            {
+                m.viewport.hovered_idx = nh_idx;
+                m.viewport.hovered_header = nh_hdr;
+                m.viewport.hovered_divider = nh_div;
+                dirty = true;
+            }
+        }
+
+        m.hover_cursor_resize = resize_cursor;
+        dirty
+    }
+
+    fn on_mouse_leave(&mut self) {
+        let Ok(mut m) = self.model.try_borrow_mut() else {
+            return;
+        };
+        m.tab_bar.hovered = None;
+        m.nav_bar.hovered = None;
+        m.command_bar.hovered = None;
+        m.status_bar.hovered = None;
+        m.nav_pane.on_mouse_leave();
+        m.home_view.on_mouse_leave();
+        m.details_pane.on_mouse_leave();
+        m.viewport.hovered_idx = None;
+        m.viewport.hovered_header = None;
+        m.viewport.hovered_divider = None;
+        m.viewport.scrollbar.hovered = false;
+        m.hover_cursor_resize = false;
+        if m.hwnd.is_invalid() || unsafe { GetCapture() } != m.hwnd {
+            m.cancel_active_drags();
+        }
+    }
+
+    fn on_capture_changed(&mut self) {
+        let Ok(mut m) = self.model.try_borrow_mut() else {
+            return;
+        };
+        m.cancel_active_drags();
+    }
+
+    fn on_mouse_down(
+        &mut self,
+        button: MouseButton,
+        x_dip: f32,
+        y_dip: f32,
+        modifiers: u32,
+        click_count: u32,
+    ) -> bool {
+        let Ok(mut m) = self.model.try_borrow_mut() else {
+            return false;
+        };
+        let handled = Self::handle_mouse_down(&mut m, button, x_dip, y_dip, modifiers, click_count);
+        capture_mouse_if_needed(m.hwnd, m.has_active_drag());
+        handled
     }
 
     fn on_mouse_up(&mut self, button: MouseButton, x_dip: f32, y_dip: f32, _modifiers: u32) -> bool {
@@ -2670,6 +2791,7 @@ impl WindowEventHandler for ExplorerWindowHandler {
                 m.shared
                     .borrow()
                     .push_cmd(ControllerCmd::SaveConfig, Some(m.hwnd));
+                release_mouse_capture_if_owned(m.hwnd);
                 return true;
             }
 
@@ -2720,6 +2842,7 @@ impl WindowEventHandler for ExplorerWindowHandler {
                     dirty = true;
                 }
             }
+            release_mouse_capture_if_owned(m.hwnd);
         }
 
         dirty
@@ -2775,6 +2898,7 @@ impl WindowEventHandler for ExplorerWindowHandler {
             }
             let item_count = m.active_tab().view_indices.len();
             if m.viewport.on_mouse_wheel(delta_y, item_count) {
+                m.save_active_scroll();
                 m.trigger_visible_thumbnails_if_needed();
                 return true;
             }
@@ -2975,6 +3099,7 @@ impl WindowEventHandler for ExplorerWindowHandler {
                         )
                     };
                     if moved {
+                        m.save_active_scroll();
                         m.trigger_visible_thumbnails_if_needed();
                         m.sync_ui_from_active_tab();
                         return true;
@@ -3019,6 +3144,7 @@ impl WindowEventHandler for ExplorerWindowHandler {
             } = split_model(&mut m);
             viewport.click_item(target_idx, false, false, &mut tab_bar.tabs[idx].selection);
             viewport.ensure_visible(target_idx, count);
+            m.save_active_scroll();
             m.trigger_visible_thumbnails_if_needed();
             m.sync_ui_from_active_tab();
             return true;
@@ -3068,6 +3194,12 @@ impl WindowEventHandler for ExplorerWindowHandler {
                 }
                 Some(LRESULT(0))
             }
+            WM_CLIPBOARDUPDATE_MSG => {
+                m.can_paste = has_clipboard_paths();
+                m.sync_ui_from_active_tab();
+                m.invalidate();
+                Some(LRESULT(0))
+            }
             WM_ACTIVATE => {
                 let active = (wparam.0 & 0xFFFF) as u32 != 0;
                 m.window_focused = active;
@@ -3076,6 +3208,8 @@ impl WindowEventHandler for ExplorerWindowHandler {
                         .borrow()
                         .active_hwnd
                         .store(hwnd_key(hwnd), Ordering::Release);
+                    m.can_paste = has_clipboard_paths();
+                    m.sync_ui_from_active_tab();
                 }
                 m.invalidate();
                 None
@@ -3115,6 +3249,9 @@ impl WindowEventHandler for ExplorerWindowHandler {
             for tab in &mut m.tab_bar.tabs {
                 tab.cancel_background_work();
             }
+            unsafe {
+                let _ = RemoveClipboardFormatListener(hwnd);
+            }
             let _ = revoke_drop_target(hwnd);
             m.shared
                 .borrow()
@@ -3125,6 +3262,7 @@ impl WindowEventHandler for ExplorerWindowHandler {
 
 struct ModelParts<'a> {
     tab_bar: &'a mut TabBarState,
+    home_view: &'a mut HomeViewState,
     viewport: &'a mut ViewportState,
     details_pane: &'a mut DetailsPaneState,
     status_bar: &'a mut StatusBarState,
@@ -3134,6 +3272,7 @@ struct ModelParts<'a> {
 fn split_model(m: &mut WindowModel) -> ModelParts<'_> {
     ModelParts {
         tab_bar: &mut m.tab_bar,
+        home_view: &mut m.home_view,
         viewport: &mut m.viewport,
         details_pane: &mut m.details_pane,
         status_bar: &mut m.status_bar,
@@ -3241,6 +3380,9 @@ impl AppController {
             Box::new(rust_explorer::ui::window::NoopWindowHandler),
         )?;
         let hwnd = host.hwnd();
+        unsafe {
+            let _ = AddClipboardFormatListener(hwnd);
+        }
         if let Some((px, py)) = pos_px {
             unsafe {
                 let _ = SetWindowPos(
@@ -3406,6 +3548,7 @@ impl AppController {
             let strip = m.layout.tab_strip;
             m.tab_bar.end_drag();
             m.dragging_tab = false;
+            release_mouse_capture_if_owned(source_hwnd);
             m.tab_bar.compute_layout(strip);
             m.sync_ui_from_active_tab();
             m.invalidate();
@@ -3559,13 +3702,9 @@ impl AppController {
 
         for drives in drives_list {
             self.shared.borrow_mut().drives = drives.clone();
-            let (kf, pinned) = {
-                let s = self.shared.borrow();
-                (s.known_folders.clone(), s.config.pinned_folders.clone())
-            };
             for win in self.windows.values() {
                 let mut m = win.model.borrow_mut();
-                m.nav_pane.rebuild(&kf, &pinned, &drives);
+                m.nav_pane.set_drives(&drives);
                 if WindowModel::is_home_or_this_pc(&m.active_tab().location) {
                     m.update_home_data();
                     m.sync_ui_from_active_tab();
@@ -3618,6 +3757,15 @@ impl AppController {
                 m.tab_extras[tab_idx].loading = false;
                 match scan.result {
                     Ok(snap) => {
+                        let active_rename_name = if tab_idx == m.tab_bar.active_idx
+                            && m.inline_edit.is_open()
+                            && matches!(m.inline_edit.mode(), Some(InlineEditMode::Rename { .. }))
+                        {
+                            m.renaming_item_name.clone()
+                        } else {
+                            None
+                        };
+
                         m.tab_bar.tabs[tab_idx].snapshot = snap;
                         m.rebuild_tab_view_indices(tab_idx);
 
@@ -3654,6 +3802,23 @@ impl AppController {
 
                         if tab_idx == m.tab_bar.active_idx {
                             m.sync_ui_from_active_tab();
+                            if let Some(rename_name) = active_rename_name {
+                                let found_idx = m.tab_bar.tabs[tab_idx]
+                                    .view_indices
+                                    .iter()
+                                    .position(|&ei| {
+                                        m.tab_bar.tabs[tab_idx].snapshot.name_str(ei as usize)
+                                            == rename_name
+                                    });
+                                if let Some(new_idx) = found_idx {
+                                    m.inline_edit.set_rename_target(new_idx);
+                                    let rect = m.rename_edit_rect(new_idx);
+                                    let dpi = m.dpi;
+                                    m.inline_edit.reposition(rect, dpi);
+                                } else {
+                                    m.close_inline_edit();
+                                }
+                            }
                         }
                     }
                     Err(ScanError::NotFound) => {
@@ -3983,6 +4148,7 @@ impl AppController {
                 );
             }
             ControllerCmd::StartDragDrop { hwnd, paths } => {
+                release_mouse_capture_if_owned(hwnd);
                 let _ = start_drag_drop(&paths);
                 if let Some(win) = self.windows.get(&hwnd_key(hwnd)) {
                     win.model.borrow_mut().refresh_active_tab();
@@ -4042,7 +4208,9 @@ impl AppController {
             } => {
                 let _ = copy_paths_to_clipboard(&paths, effect);
                 if let Some(win) = self.windows.get(&hwnd_key(hwnd)) {
-                    win.model.borrow_mut().sync_ui_from_active_tab();
+                    let mut m = win.model.borrow_mut();
+                    m.can_paste = has_clipboard_paths();
+                    m.sync_ui_from_active_tab();
                     win.host.invalidate();
                 }
             }
@@ -4080,7 +4248,7 @@ impl AppController {
                     if let Some((model_rc, tab_idx)) = self.find_window_and_tab(tab_id) {
                         let mut m = model_rc.borrow_mut();
                         m.tab_bar.tabs[tab_idx].selection.clear();
-                        m.start_load_for_tab(tab_idx, false);
+                        m.start_load_for_tab_with_scroll(tab_idx, false, true);
                         m.tab_extras[tab_idx].pending_select_names =
                             Some(HashSet::from([new_name]));
                     }
@@ -4096,7 +4264,7 @@ impl AppController {
                     if let Some((model_rc, tab_idx)) = self.find_window_and_tab(tab_id) {
                         let mut m = model_rc.borrow_mut();
                         m.pending_rename_after_scan = Some((tab_id, name));
-                        m.start_load_for_tab(tab_idx, false);
+                        m.start_load_for_tab_with_scroll(tab_idx, false, true);
                     }
                 }
             }
@@ -4106,7 +4274,7 @@ impl AppController {
                     if let Some((model_rc, tab_idx)) = self.find_window_and_tab(tab_id) {
                         let mut m = model_rc.borrow_mut();
                         m.pending_rename_after_scan = Some((tab_id, name));
-                        m.start_load_for_tab(tab_idx, false);
+                        m.start_load_for_tab_with_scroll(tab_idx, false, true);
                     }
                 }
             }
@@ -4338,5 +4506,197 @@ mod tests {
 
         ctrl.remove_and_destroy_window(hwnd1);
         assert_eq!(ctrl.window_count(), 0);
+    }
+
+    #[test]
+    fn test_scroll_preserved_across_sync_ui_and_file_op_reload() {
+        let _ole = OleGuard::init().expect("OLE init");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        for i in 0..80 {
+            std::fs::write(tmp.path().join(format!("item_{i:03}.txt")), b"x").unwrap();
+        }
+        let mut ctrl = AppController::new(false).expect("AppController::new");
+        let hwnd = ctrl
+            .open_window(Location::Path(tmp.path().to_path_buf()), false, None)
+            .expect("open window");
+
+        let win = &ctrl.windows[&hwnd_key(hwnd)];
+        {
+            let mut m = win.model.borrow_mut();
+            let snap = scan_directory(tmp.path(), None).expect("scan");
+            m.tab_bar.tabs[0].snapshot = snap;
+            m.rebuild_tab_view_indices(0);
+            m.sync_ui_from_active_tab();
+        }
+
+        let mut handler = ExplorerWindowHandler {
+            model: Rc::clone(&win.model),
+        };
+        let vp_rect = win.model.borrow().layout.viewport;
+        assert!(handler.on_mouse_wheel(-5.0, 0.0, vp_rect.x + 20.0, vp_rect.y + 40.0, 0));
+        let scrolled = win.model.borrow().viewport.scroll_offset;
+        assert!(scrolled > 0.0);
+
+        // sync_ui_from_active_tab (triggered by clicks/keys/marquee) must NOT reset scroll_offset
+        {
+            let mut m = win.model.borrow_mut();
+            m.sync_ui_from_active_tab();
+            assert!((m.viewport.scroll_offset - scrolled).abs() < 0.01);
+            assert!((m.active_tab().scroll_offset - scrolled).abs() < 0.01);
+        }
+
+        // Navigating via End key + sync_ui_from_active_tab must keep scroll_offset at bottom
+        assert!(handler.on_key_down(VK_END.0, LPARAM(0)));
+        let end_scroll = win.model.borrow().viewport.scroll_offset;
+        assert!(end_scroll > scrolled);
+        assert!((win.model.borrow().active_tab().scroll_offset - end_scroll).abs() < 0.01);
+
+        // Simulated Rename/NewFolder/NewFile reload preserves pending_scroll
+        {
+            let mut m = win.model.borrow_mut();
+            m.start_load_for_tab_with_scroll(0, false, true);
+            assert_eq!(m.tab_extras[0].pending_scroll, Some(end_scroll));
+            assert!((m.viewport.scroll_offset - end_scroll).abs() < 0.01);
+        }
+
+        ctrl.remove_and_destroy_window(hwnd);
+    }
+
+    #[test]
+    fn test_watcher_rescan_preserves_active_inline_rename() {
+        let _ole = OleGuard::init().expect("OLE init");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(tmp.path().join("New folder")).unwrap();
+        let mut ctrl = AppController::new(false).expect("AppController::new");
+        let hwnd = ctrl
+            .open_window(Location::Path(tmp.path().to_path_buf()), false, None)
+            .expect("open window");
+
+        let tab_id = {
+            let win = &ctrl.windows[&hwnd_key(hwnd)];
+            let mut m = win.model.borrow_mut();
+            let snap = scan_directory(tmp.path(), None).expect("scan");
+            m.tab_bar.tabs[0].snapshot = snap;
+            m.rebuild_tab_view_indices(0);
+            m.tab_bar.tabs[0].selection.insert(0);
+            m.sync_ui_from_active_tab();
+            m.open_rename_edit();
+            assert!(m.inline_edit.is_open());
+            m.tab_extras[0].tab_id
+        };
+
+        // Simulate DirWatcher WM_APP_DIR_CHANGED firing while inline rename is open
+        let token = ctrl.windows[&hwnd_key(hwnd)].model.borrow().tab_extras[0].watch_token;
+        let mut handler = ExplorerWindowHandler {
+            model: Rc::clone(&ctrl.windows[&hwnd_key(hwnd)].model),
+        };
+        let _ = handler.on_app_message(hwnd, WM_APP_DIR_CHANGED, WPARAM(token as usize), LPARAM(0));
+
+        assert!(
+            ctrl.windows[&hwnd_key(hwnd)]
+                .model
+                .borrow()
+                .inline_edit
+                .is_open(),
+            "WM_APP_DIR_CHANGED must not close active inline rename"
+        );
+
+        // Simulate watcher scan finishing with another folder sorted before "New folder"
+        std::fs::create_dir(tmp.path().join("AAA_before")).unwrap();
+        let new_snap = scan_directory(tmp.path(), None).expect("rescan");
+        let gen = ctrl.windows[&hwnd_key(hwnd)]
+            .model
+            .borrow()
+            .active_tab()
+            .generation;
+        ctrl.shared.borrow().mailbox.lock().unwrap().scans.push_back(ScanCompletion {
+            tab_id,
+            generation: gen,
+            path: tmp.path().to_path_buf(),
+            result: Ok(new_snap),
+        });
+        ctrl.process_pending_commands();
+
+        {
+            let win = &ctrl.windows[&hwnd_key(hwnd)];
+            let m = win.model.borrow();
+            assert!(m.inline_edit.is_open());
+            assert_eq!(
+                m.inline_edit.mode(),
+                Some(InlineEditMode::Rename {
+                    target_idx: 1,
+                    is_dir: true,
+                })
+            );
+        }
+
+        ctrl.remove_and_destroy_window(hwnd);
+    }
+
+    #[test]
+    fn test_drag_capture_cleanup_and_clipboard_cache() {
+        let _ole = OleGuard::init().expect("OLE init");
+        let mut ctrl = AppController::new(false).expect("AppController::new");
+        let hwnd = ctrl
+            .open_window(Location::Home, false, None)
+            .expect("open window");
+
+        let win = &ctrl.windows[&hwnd_key(hwnd)];
+        let mut handler = ExplorerWindowHandler {
+            model: Rc::clone(&win.model),
+        };
+
+        // Start nav splitter drag -> acquires capture; mouse_up releases capture & clears drag
+        let splitter = win.model.borrow().layout.nav_splitter;
+        assert!(handler.on_mouse_down(
+            MouseButton::Left,
+            splitter.x + 1.0,
+            splitter.y + 10.0,
+            0,
+            1
+        ));
+        assert!(win.model.borrow().dragging_nav_splitter);
+        assert_eq!(unsafe { GetCapture() }, hwnd);
+        assert!(handler.on_mouse_up(
+            MouseButton::Left,
+            splitter.x + 1.0,
+            splitter.y + 10.0,
+            0
+        ));
+        assert!(!win.model.borrow().dragging_nav_splitter);
+        assert_ne!(unsafe { GetCapture() }, hwnd);
+
+        // Start another drag and lose capture via ReleaseCapture() -> WM_CAPTURECHANGED cleans up
+        assert!(handler.on_mouse_down(
+            MouseButton::Left,
+            splitter.x + 1.0,
+            splitter.y + 10.0,
+            0,
+            1
+        ));
+        assert!(win.model.borrow().dragging_nav_splitter);
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        assert!(!win.model.borrow().dragging_nav_splitter);
+
+        // Hover details pane scrollbar then leave -> hovered and uncaptured drag cleared
+        {
+            let mut m = win.model.borrow_mut();
+            m.details_pane.scrollbar.hovered = true;
+            m.dragging_tab = true;
+        }
+        handler.on_mouse_leave();
+        {
+            let m = win.model.borrow();
+            assert!(!m.details_pane.scrollbar.hovered);
+            assert!(!m.dragging_tab);
+        }
+
+        // Fast clipboard check API compiles and updates cached can_paste on WM_CLIPBOARDUPDATE
+        let _ = rust_explorer::shell::clipboard::has_clipboard_paths();
+        let _ = handler.on_app_message(hwnd, WM_CLIPBOARDUPDATE_MSG, WPARAM(0), LPARAM(0));
+
+        ctrl.remove_and_destroy_window(hwnd);
     }
 }

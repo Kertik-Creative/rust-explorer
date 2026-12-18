@@ -36,6 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN,
     WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
     WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
+    WM_CAPTURECHANGED,
 };
 use windows_core::BOOL;
 
@@ -114,6 +115,7 @@ pub trait WindowEventHandler {
         false
     }
     fn on_mouse_leave(&mut self) {}
+    fn on_capture_changed(&mut self) {}
     fn on_mouse_down(
         &mut self,
         _button: MouseButton,
@@ -1097,6 +1099,16 @@ fn dispatch_window_message(
             if let Ok(mut state) = inner_rc.try_borrow_mut() {
                 state.tracking_client_leave = false;
                 state.handler.on_mouse_leave();
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_CAPTURECHANGED => {
+            if let Ok(mut state) = inner_rc.try_borrow_mut() {
+                state.handler.on_capture_changed();
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }

@@ -3,6 +3,7 @@ use std::path::Path;
 
 use crate::core::snapshot::{DirSnapshot, EntryFlags, Location};
 use crate::shell::icons::{IconAndThumbCache, IconSizeBucket};
+use crate::ui::controls::home_view::{HomeCardId, HomeViewState};
 use crate::ui::controls::status_bar::format_byte_size;
 use crate::ui::controls::tab_bar::{location_glyph, location_title};
 use crate::ui::controls::viewport::{
@@ -36,6 +37,37 @@ fn format_attributes(flags: EntryFlags) -> String {
     } else {
         parts.join(", ")
     }
+}
+
+fn drive_type_label(drive_type: u32) -> &'static str {
+    match drive_type {
+        2 => "Removable Disk",
+        3 => "Local Disk",
+        4 => "Network Drive",
+        5 => "CD/DVD Drive",
+        6 => "RAM Disk",
+        _ => "Drive",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DetailsPreview {
+    Glyph {
+        glyph: &'static str,
+        accent: bool,
+    },
+    EntryIcon {
+        entry_idx: usize,
+        is_dir: bool,
+        icon_index: i32,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetailsContent {
+    pub heading: String,
+    pub preview: DetailsPreview,
+    pub fields: Vec<(String, String)>,
 }
 
 /// Right-hand Details pane displaying a large thumbnail/icon preview and metadata for the
@@ -107,6 +139,212 @@ impl DetailsPaneState {
         self.scrollbar.on_mouse_up()
     }
 
+    pub fn on_mouse_leave(&mut self) -> bool {
+        if self.scrollbar.hovered {
+            self.scrollbar.hovered = false;
+            return true;
+        }
+        false
+    }
+
+    pub fn compute_content_height(field_count: usize) -> f32 {
+        DETAILS_PAD_DIP
+            + PREVIEW_BOX_H_DIP
+            + 14.0
+            + 32.0
+            + 10.0
+            + field_count as f32 * FIELD_ROW_H_DIP
+            + DETAILS_PAD_DIP
+    }
+
+    pub fn sync_content_height(&mut self, field_count: usize) {
+        self.content_height = Self::compute_content_height(field_count);
+        let max_s = FluentScrollbar::max_scroll(self.content_height, self.rect.height);
+        self.scroll_offset = self.scroll_offset.clamp(0.0, max_s);
+    }
+
+    pub fn build_content(
+        location: &Location,
+        snap: &DirSnapshot,
+        view_indices: &[u32],
+        selection: &HashSet<usize>,
+        home_view: Option<&HomeViewState>,
+    ) -> DetailsContent {
+        if matches!(location, Location::Home | Location::ThisPc) {
+            if let Some(hv) = home_view {
+                match hv.selected {
+                    Some(HomeCardId::QuickAccess(idx)) => {
+                        if let Some(card) = hv.quick_cards.get(idx) {
+                            return DetailsContent {
+                                heading: card.label.clone(),
+                                preview: DetailsPreview::Glyph {
+                                    glyph: card.glyph,
+                                    accent: true,
+                                },
+                                fields: vec![
+                                    ("Type".to_string(), "Folder".to_string()),
+                                    (
+                                        "Location".to_string(),
+                                        card.path.to_string_lossy().into_owned(),
+                                    ),
+                                ],
+                            };
+                        }
+                    }
+                    Some(HomeCardId::Drive(idx)) => {
+                        if let Some(card) = hv.drive_cards.get(idx) {
+                            let mut fields = vec![
+                                (
+                                    "Type".to_string(),
+                                    drive_type_label(card.drive.drive_type).to_string(),
+                                ),
+                                ("Location".to_string(), card.drive.root.clone()),
+                            ];
+                            if card.drive.total_bytes > 0 {
+                                let used = card
+                                    .drive
+                                    .total_bytes
+                                    .saturating_sub(card.drive.free_bytes);
+                                fields.push((
+                                    "Capacity".to_string(),
+                                    format_byte_size(card.drive.total_bytes),
+                                ));
+                                fields.push(("Used space".to_string(), format_byte_size(used)));
+                                fields.push((
+                                    "Free space".to_string(),
+                                    format_byte_size(card.drive.free_bytes),
+                                ));
+                            } else {
+                                fields.push((
+                                    "Status".to_string(),
+                                    "Removable / Unmounted".to_string(),
+                                ));
+                            }
+                            return DetailsContent {
+                                heading: card.label.clone(),
+                                preview: DetailsPreview::Glyph {
+                                    glyph: "\u{EDA2}",
+                                    accent: false,
+                                },
+                                fields,
+                            };
+                        }
+                    }
+                    None => {}
+                }
+                let heading = location_title(location);
+                return DetailsContent {
+                    heading: heading.clone(),
+                    preview: DetailsPreview::Glyph {
+                        glyph: location_glyph(location),
+                        accent: true,
+                    },
+                    fields: vec![
+                        ("Location".to_string(), heading),
+                        ("Items".to_string(), format!("{}", hv.total_items())),
+                    ],
+                };
+            }
+        }
+
+        let is_recycle = matches!(location, Location::RecycleBin);
+        let selected_entries: Vec<usize> = selection
+            .iter()
+            .filter_map(|&vi| view_indices.get(vi).map(|&ei| ei as usize))
+            .collect();
+
+        if selected_entries.is_empty() {
+            let heading = location_title(location);
+            let loc_str = match location {
+                Location::Path(p) => p.to_string_lossy().into_owned(),
+                _ => heading.clone(),
+            };
+            return DetailsContent {
+                heading,
+                preview: DetailsPreview::Glyph {
+                    glyph: location_glyph(location),
+                    accent: true,
+                },
+                fields: vec![
+                    ("Location".to_string(), loc_str),
+                    ("Items".to_string(), format!("{}", view_indices.len())),
+                ],
+            };
+        }
+
+        if selected_entries.len() == 1 {
+            let entry_idx = selected_entries[0];
+            let entry = snap.entry(entry_idx);
+            let is_dir = entry.flags.contains(EntryFlags::DIR);
+            let heading = snap.name_str(entry_idx).to_string();
+            let mut fields = Vec::new();
+            fields.push((
+                "Type".to_string(),
+                format_entry_type(snap.ext_str(entry_idx), is_dir),
+            ));
+            if !is_dir || entry.size > 0 {
+                fields.push(("Size".to_string(), format_byte_size(entry.size)));
+            }
+            if is_recycle {
+                let orig = snap.rel_path_str(entry_idx);
+                if !orig.is_empty() {
+                    fields.push(("Original location".to_string(), orig.to_string()));
+                }
+                let deleted = format_filetime(entry.modified_ft);
+                if !deleted.is_empty() {
+                    fields.push(("Date deleted".to_string(), deleted));
+                }
+            } else {
+                let modified = format_filetime(entry.modified_ft);
+                if !modified.is_empty() {
+                    fields.push(("Date modified".to_string(), modified));
+                }
+                let created = format_filetime(entry.created_ft);
+                if !created.is_empty() {
+                    fields.push(("Date created".to_string(), created));
+                }
+            }
+            fields.push(("Attributes".to_string(), format_attributes(entry.flags)));
+            return DetailsContent {
+                heading,
+                preview: DetailsPreview::EntryIcon {
+                    entry_idx,
+                    is_dir,
+                    icon_index: entry.icon_index,
+                },
+                fields,
+            };
+        }
+
+        let count = selected_entries.len();
+        let mut total_bytes: u64 = 0;
+        let mut dirs = 0usize;
+        let mut files = 0usize;
+        for entry_idx in selected_entries {
+            let entry = snap.entry(entry_idx);
+            if entry.flags.contains(EntryFlags::DIR) {
+                dirs += 1;
+            } else {
+                files += 1;
+                total_bytes = total_bytes.saturating_add(entry.size);
+            }
+        }
+        DetailsContent {
+            heading: format!("{count} items selected"),
+            preview: DetailsPreview::Glyph {
+                glyph: "\u{E8B3}",
+                accent: true,
+            },
+            fields: vec![
+                (
+                    "Selection".to_string(),
+                    format!("{dirs} folders, {files} files"),
+                ),
+                ("Total size".to_string(), format_byte_size(total_bytes)),
+            ],
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
@@ -120,10 +358,14 @@ impl DetailsPaneState {
         base_dir: Option<&Path>,
         icon_cache: &IconAndThumbCache,
         dpi: u32,
+        home_view: Option<&HomeViewState>,
     ) {
         if self.rect.width <= 0.0 || self.rect.height <= 0.0 {
             return;
         }
+
+        let content = Self::build_content(location, snap, view_indices, selection, home_view);
+        self.sync_content_height(content.fields.len());
 
         rt.push_clip(self.rect);
 
@@ -136,136 +378,70 @@ impl DetailsPaneState {
         rt.fill_rounded_rect(preview_rect, 8.0, 8.0, theme.surface_base);
         rt.draw_rounded_rect(preview_rect, 8.0, 8.0, theme.border_hairline, 1.0);
 
-        let is_recycle = matches!(location, Location::RecycleBin);
-        let selected_entries: Vec<usize> = selection
-            .iter()
-            .filter_map(|&vi| view_indices.get(vi).map(|&ei| ei as usize))
-            .collect();
-
-        let mut fields: Vec<(&str, String)> = Vec::new();
-        let heading: String;
-
-        if selected_entries.is_empty() {
-            heading = location_title(location);
-            let icon_rect = Rect::new(
-                preview_rect.x + (preview_rect.width - 48.0) * 0.5,
-                preview_rect.y + (preview_rect.height - 48.0) * 0.5,
-                48.0,
-                48.0,
-            );
-            rt.draw_text(
-                location_glyph(location),
-                &graphics.icon_glyph_large,
-                icon_rect,
-                theme.accent,
-            );
-            fields.push((
-                "Location",
-                match location {
-                    Location::Path(p) => p.to_string_lossy().into_owned(),
-                    _ => heading.clone(),
-                },
-            ));
-            fields.push(("Items", format!("{}", view_indices.len())));
-        } else if selected_entries.len() == 1 {
-            let entry_idx = selected_entries[0];
-            let entry = snap.entry(entry_idx);
-            let is_dir = entry.flags.contains(EntryFlags::DIR);
-            heading = snap.name_str(entry_idx).to_string();
-
-            let bucket = IconSizeBucket::from_dip_and_dpi(96.0, dpi);
-            let full_path = ViewportState::entry_full_path(base_dir, snap, entry_idx);
-            let thumb = full_path
-                .as_deref()
-                .and_then(|p| icon_cache.get_cached_thumbnail(p, bucket))
-                .or_else(|| {
-                    (entry.icon_index >= 0)
-                        .then(|| icon_cache.get_cached_icon(entry.icon_index, bucket))
-                        .flatten()
-                });
-            let icon_rect = Rect::new(
-                preview_rect.x + (preview_rect.width - 80.0) * 0.5,
-                preview_rect.y + (preview_rect.height - 80.0) * 0.5,
-                80.0,
-                80.0,
-            );
-            draw_item_icon(
-                rt,
-                graphics,
-                theme,
-                is_dir,
-                icon_rect,
-                thumb.as_deref(),
-                bucket,
-                1.0,
-                true,
-            );
-
-            fields.push(("Type", format_entry_type(snap.ext_str(entry_idx), is_dir)));
-            if !is_dir || entry.size > 0 {
-                fields.push(("Size", format_byte_size(entry.size)));
-            }
-            if is_recycle {
-                let orig = snap.rel_path_str(entry_idx);
-                if !orig.is_empty() {
-                    fields.push(("Original location", orig.to_string()));
-                }
-                let deleted = format_filetime(entry.modified_ft);
-                if !deleted.is_empty() {
-                    fields.push(("Date deleted", deleted));
-                }
-            } else {
-                let modified = format_filetime(entry.modified_ft);
-                if !modified.is_empty() {
-                    fields.push(("Date modified", modified));
-                }
-                let created = format_filetime(entry.created_ft);
-                if !created.is_empty() {
-                    fields.push(("Date created", created));
-                }
-            }
-            fields.push(("Attributes", format_attributes(entry.flags)));
-        } else {
-            let count = selected_entries.len();
-            heading = format!("{count} items selected");
-            let icon_rect = Rect::new(
-                preview_rect.x + (preview_rect.width - 48.0) * 0.5,
-                preview_rect.y + (preview_rect.height - 48.0) * 0.5,
-                48.0,
-                48.0,
-            );
-            rt.draw_text(
-                "\u{E8B3}",
-                &graphics.icon_glyph_large,
-                icon_rect,
-                theme.accent,
-            );
-
-            let mut total_bytes: u64 = 0;
-            let mut dirs = 0usize;
-            let mut files = 0usize;
-            for entry_idx in selected_entries {
-                let entry = snap.entry(entry_idx);
-                if entry.flags.contains(EntryFlags::DIR) {
-                    dirs += 1;
+        match content.preview {
+            DetailsPreview::Glyph { glyph, accent } => {
+                let icon_rect = Rect::new(
+                    preview_rect.x + (preview_rect.width - 48.0) * 0.5,
+                    preview_rect.y + (preview_rect.height - 48.0) * 0.5,
+                    48.0,
+                    48.0,
+                );
+                let color = if accent {
+                    theme.accent
                 } else {
-                    files += 1;
-                    total_bytes = total_bytes.saturating_add(entry.size);
-                }
+                    theme.text_secondary
+                };
+                rt.draw_text(glyph, &graphics.icon_glyph_large, icon_rect, color);
             }
-            fields.push(("Selection", format!("{dirs} folders, {files} files")));
-            fields.push(("Total size", format_byte_size(total_bytes)));
+            DetailsPreview::EntryIcon {
+                entry_idx,
+                is_dir,
+                icon_index,
+            } => {
+                let bucket = IconSizeBucket::from_dip_and_dpi(96.0, dpi);
+                let full_path = ViewportState::entry_full_path(base_dir, snap, entry_idx);
+                let thumb = full_path
+                    .as_deref()
+                    .and_then(|p| icon_cache.get_cached_thumbnail(p, bucket))
+                    .or_else(|| {
+                        (icon_index >= 0)
+                            .then(|| icon_cache.get_cached_icon(icon_index, bucket))
+                            .flatten()
+                    });
+                let icon_rect = Rect::new(
+                    preview_rect.x + (preview_rect.width - 80.0) * 0.5,
+                    preview_rect.y + (preview_rect.height - 80.0) * 0.5,
+                    80.0,
+                    80.0,
+                );
+                draw_item_icon(
+                    rt,
+                    graphics,
+                    theme,
+                    is_dir,
+                    icon_rect,
+                    thumb.as_deref(),
+                    bucket,
+                    1.0,
+                    true,
+                );
+            }
         }
 
         y += PREVIEW_BOX_H_DIP + 14.0;
         let title_rect = Rect::new(x, y, inner_w, 26.0);
-        rt.draw_text(&heading, &graphics.text_body_bold, title_rect, theme.text_primary);
+        rt.draw_text(
+            &content.heading,
+            &graphics.text_body_bold,
+            title_rect,
+            theme.text_primary,
+        );
         y += 32.0;
 
         rt.draw_line(x, y, x + inner_w, y, theme.border_hairline, 1.0);
         y += 10.0;
 
-        for (label, value) in &fields {
+        for (label, value) in &content.fields {
             let lbl_rect = Rect::new(x, y, inner_w, 16.0);
             let val_rect = Rect::new(x, y + 17.0, inner_w, 20.0);
             rt.draw_text(label, &graphics.text_small, lbl_rect, theme.text_secondary);
@@ -273,7 +449,6 @@ impl DetailsPaneState {
             y += FIELD_ROW_H_DIP;
         }
 
-        self.content_height = (y + self.scroll_offset - self.rect.y) + DETAILS_PAD_DIP;
         rt.pop_clip();
 
         self.scrollbar.render(
@@ -284,5 +459,131 @@ impl DetailsPaneState {
             self.rect.height,
             self.scroll_offset,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::scanner::DriveInfo;
+    use crate::shell::known_folders::KnownFolders;
+    use crate::ui::controls::home_view::{HomeCardId, HomeViewState};
+    use std::path::PathBuf;
+
+    #[test]
+    fn test_details_pane_clamps_scroll_before_render_and_resets_hover_on_leave() {
+        let mut dp = DetailsPaneState::new();
+        dp.set_rect(Rect::new(900.0, 136.0, 280.0, 240.0));
+
+        let mut snap = DirSnapshot::new();
+        snap.push_entry(
+            "report.txt",
+            "",
+            4096,
+            133_500_000_000_000_000,
+            133_400_000_000_000_000,
+            0x20,
+            -1,
+            EntryFlags::ARCHIVE,
+        );
+        snap.push_entry("other.txt", "", 1024, 0, 0, 0x20, -1, EntryFlags::ARCHIVE);
+        let view = vec![0, 1];
+
+        // 5-field single item overflows 240px height -> scrollable
+        let single_sel = HashSet::from([0]);
+        let single_content = DetailsPaneState::build_content(
+            &Location::Path(PathBuf::from(r"C:\Test")),
+            &snap,
+            &view,
+            &single_sel,
+            None,
+        );
+        dp.sync_content_height(single_content.fields.len());
+        assert!(dp.content_height > 240.0);
+        assert!(dp.on_mouse_wheel(-10.0));
+        assert!(dp.scroll_offset > 0.0);
+
+        // Hover scrollbar then leave -> hovered must reset
+        let strip = FluentScrollbar::hit_strip(dp.rect);
+        assert!(dp.on_mouse_move(strip.x + 2.0, strip.y + 10.0));
+        assert!(dp.scrollbar.hovered);
+        assert!(dp.on_mouse_leave());
+        assert!(!dp.scrollbar.hovered);
+
+        // Switch to shorter 2-field multi-selection -> scroll_offset must immediately clamp
+        let multi_sel = HashSet::from([0, 1]);
+        let multi_content = DetailsPaneState::build_content(
+            &Location::Path(PathBuf::from(r"C:\Test")),
+            &snap,
+            &view,
+            &multi_sel,
+            None,
+        );
+        dp.sync_content_height(multi_content.fields.len());
+        let max_s = FluentScrollbar::max_scroll(dp.content_height, dp.rect.height);
+        assert!(
+            dp.scroll_offset <= max_s,
+            "expected scroll_offset {} <= max_scroll {}",
+            dp.scroll_offset,
+            max_s
+        );
+    }
+
+    #[test]
+    fn test_details_pane_home_and_this_pc_selection() {
+        let kf = KnownFolders {
+            desktop: Some(PathBuf::from(r"C:\Users\Test\Desktop")),
+            downloads: Some(PathBuf::from(r"C:\Users\Test\Downloads")),
+            documents: None,
+            pictures: None,
+            music: None,
+            videos: None,
+            onedrive: None,
+        };
+        let drives = vec![DriveInfo {
+            root: r"C:\".to_string(),
+            label: "OS".to_string(),
+            drive_type: 3,
+            total_bytes: 500_000_000_000,
+            free_bytes: 120_000_000_000,
+        }];
+        let mut home = HomeViewState::new();
+        home.update_data(false, &kf, &[], &drives);
+
+        let empty_snap = DirSnapshot::new();
+        let empty_sel = HashSet::new();
+
+        let no_sel_content =
+            DetailsPaneState::build_content(&Location::Home, &empty_snap, &[], &empty_sel, Some(&home));
+        assert_eq!(no_sel_content.heading, "Home");
+        assert!(no_sel_content
+            .fields
+            .iter()
+            .any(|(k, v)| k == "Items" && v == &home.total_items().to_string()));
+
+        home.selected = Some(HomeCardId::QuickAccess(0));
+        let qa_content =
+            DetailsPaneState::build_content(&Location::Home, &empty_snap, &[], &empty_sel, Some(&home));
+        assert_eq!(qa_content.heading, "Desktop");
+        assert!(qa_content
+            .fields
+            .iter()
+            .any(|(k, v)| k == "Location" && v == r"C:\Users\Test\Desktop"));
+
+        home.selected = Some(HomeCardId::Drive(0));
+        let drive_content = DetailsPaneState::build_content(
+            &Location::ThisPc,
+            &empty_snap,
+            &[],
+            &empty_sel,
+            Some(&home),
+        );
+        assert_eq!(drive_content.heading, "OS (C:)");
+        assert!(drive_content
+            .fields
+            .iter()
+            .any(|(k, v)| k == "Type" && v == "Local Disk"));
+        assert!(drive_content.fields.iter().any(|(k, _)| k == "Capacity"));
+        assert!(drive_content.fields.iter().any(|(k, _)| k == "Free space"));
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::core::scanner::DriveInfo;
@@ -274,6 +274,13 @@ impl NavPaneState {
     }
 
     pub fn set_drives(&mut self, drives: &[DriveInfo]) {
+        let mut existing_by_root: HashMap<String, usize> = HashMap::new();
+        for &cid in &self.nodes[self.this_pc_id].children {
+            if let Some(ref info) = self.nodes[cid].drive_info {
+                existing_by_root.insert(info.root.to_ascii_lowercase(), cid);
+            }
+        }
+
         let mut drive_ids = Vec::with_capacity(drives.len());
         for d in drives {
             let letter = d.root.trim_end_matches('\\');
@@ -282,23 +289,32 @@ impl NavPaneState {
             } else {
                 format!("{} ({letter})", d.label)
             };
-            let id = self.push_node(NavTreeNode {
-                id: 0,
-                label,
-                glyph: "\u{EDA2}",
-                depth: 1,
-                target: NavNodeTarget::Location(Location::Path(PathBuf::from(&d.root))),
-                expandable: true,
-                expanded: false,
-                children_loaded: false,
-                loading: false,
-                drive_info: Some(d.clone()),
-                children: Vec::new(),
-            });
-            drive_ids.push(id);
+            let key = d.root.to_ascii_lowercase();
+            if let Some(&existing_id) = existing_by_root.get(&key) {
+                self.nodes[existing_id].label = label;
+                self.nodes[existing_id].drive_info = Some(d.clone());
+                drive_ids.push(existing_id);
+            } else {
+                let id = self.push_node(NavTreeNode {
+                    id: 0,
+                    label,
+                    glyph: "\u{EDA2}",
+                    depth: 1,
+                    target: NavNodeTarget::Location(Location::Path(PathBuf::from(&d.root))),
+                    expandable: true,
+                    expanded: false,
+                    children_loaded: false,
+                    loading: false,
+                    drive_info: Some(d.clone()),
+                    children: Vec::new(),
+                });
+                drive_ids.push(id);
+            }
         }
         self.nodes[self.this_pc_id].children = drive_ids;
         self.nodes[self.this_pc_id].children_loaded = true;
+        self.hovered_vis_idx = None;
+        self.hovered_chevron_vis_idx = None;
         self.rebuild_visible_list();
     }
 
@@ -734,5 +750,114 @@ mod tests {
         );
         assert_eq!(nav.visible_ids.len(), before_count + 2);
         assert!(nav.nodes[c_node_id].expanded);
+    }
+
+    #[test]
+    fn test_nav_pane_set_drives_preserves_expanded_nodes_and_scroll() {
+        let kf = KnownFolders {
+            desktop: Some(PathBuf::from(r"C:\Users\Test\Desktop")),
+            downloads: Some(PathBuf::from(r"C:\Users\Test\Downloads")),
+            documents: None,
+            pictures: None,
+            music: None,
+            videos: None,
+            onedrive: None,
+        };
+        let initial_drives = vec![
+            DriveInfo {
+                root: r"C:\".to_string(),
+                label: "Windows".to_string(),
+                drive_type: 3,
+                total_bytes: 500_000_000_000,
+                free_bytes: 100_000_000_000,
+            },
+            DriveInfo {
+                root: r"D:\".to_string(),
+                label: "Data".to_string(),
+                drive_type: 3,
+                total_bytes: 1_000_000_000_000,
+                free_bytes: 900_000_000_000,
+            },
+        ];
+
+        let mut nav = NavPaneState::new(&kf, &[], &initial_drives);
+        nav.set_rect(Rect::new(0.0, 136.0, 220.0, 160.0));
+
+        // Expand C:\ and a nested subfolder C:\Users
+        let c_vis = nav
+            .visible_ids
+            .iter()
+            .position(|&id| {
+                nav.nodes[id].target == NavNodeTarget::Location(Location::Path(PathBuf::from(r"C:\")))
+            })
+            .expect("C:\\ visible");
+        let c_id = nav.visible_ids[c_vis];
+        let _ = nav.toggle_expand(c_vis);
+        nav.apply_subdirs(
+            c_id,
+            Path::new(r"C:\"),
+            vec![
+                ("Program Files".to_string(), PathBuf::from(r"C:\Program Files"), false),
+                ("Users".to_string(), PathBuf::from(r"C:\Users"), true),
+            ],
+        );
+
+        let users_vis = nav
+            .visible_ids
+            .iter()
+            .position(|&id| {
+                nav.nodes[id].target
+                    == NavNodeTarget::Location(Location::Path(PathBuf::from(r"C:\Users")))
+            })
+            .expect("Users visible");
+        let users_id = nav.visible_ids[users_vis];
+        let _ = nav.toggle_expand(users_vis);
+        nav.apply_subdirs(
+            users_id,
+            Path::new(r"C:\Users"),
+            vec![("Alice".to_string(), PathBuf::from(r"C:\Users\Alice"), false)],
+        );
+
+        assert!(nav.on_mouse_wheel(-1.5));
+        let prev_scroll = nav.scroll_offset;
+        assert!(prev_scroll > 0.0);
+
+        // Refresh drives: C:\ has updated free_bytes, D:\ removed, E:\ added
+        let updated_drives = vec![
+            DriveInfo {
+                root: r"C:\".to_string(),
+                label: "Windows".to_string(),
+                drive_type: 3,
+                total_bytes: 500_000_000_000,
+                free_bytes: 88_000_000_000,
+            },
+            DriveInfo {
+                root: r"E:\".to_string(),
+                label: "USB".to_string(),
+                drive_type: 2,
+                total_bytes: 32_000_000_000,
+                free_bytes: 16_000_000_000,
+            },
+        ];
+        nav.set_drives(&updated_drives);
+
+        // Expanded C:\ and C:\Users -> Alice must still be visible and expanded
+        assert!(nav.nodes[c_id].expanded);
+        assert!(nav.nodes[users_id].expanded);
+        assert_eq!(
+            nav.nodes[c_id].drive_info.as_ref().map(|d| d.free_bytes),
+            Some(88_000_000_000)
+        );
+        assert!(nav.visible_ids.iter().any(|&id| {
+            nav.nodes[id].target
+                == NavNodeTarget::Location(Location::Path(PathBuf::from(r"C:\Users\Alice")))
+        }));
+        assert!(nav.visible_ids.iter().any(|&id| {
+            nav.nodes[id].target == NavNodeTarget::Location(Location::Path(PathBuf::from(r"E:\")))
+        }));
+        assert!(!nav.visible_ids.iter().any(|&id| {
+            nav.nodes[id].target == NavNodeTarget::Location(Location::Path(PathBuf::from(r"D:\")))
+        }));
+        assert!((nav.scroll_offset - prev_scroll).abs() < 0.01);
     }
 }

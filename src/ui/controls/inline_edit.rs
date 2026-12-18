@@ -353,6 +353,18 @@ impl InlineEditOverlay {
         self.inner.as_ref().map(|rc| rc.borrow().mode.clone())
     }
 
+    pub fn set_rename_target(&mut self, next_target_idx: usize) {
+        if let Some(rc) = &self.inner {
+            let mut state = rc.borrow_mut();
+            if let InlineEditMode::Rename {
+                ref mut target_idx, ..
+            } = state.mode
+            {
+                *target_idx = next_target_idx;
+            }
+        }
+    }
+
     pub fn validation_error(&self) -> Option<String> {
         self.inner
             .as_ref()

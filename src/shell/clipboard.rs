@@ -12,7 +12,7 @@ use windows::Win32::System::Com::{
     IAdviseSink, IDataObject, IDataObject_Impl, IEnumFORMATETC, IEnumFORMATETC_Impl,
     IEnumSTATDATA, DVASPECT_CONTENT, FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
 };
-use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+use windows::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW};
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
 };
@@ -363,6 +363,12 @@ pub fn copy_paths_to_clipboard(paths: &[PathBuf], effect: ClipboardEffect) -> Re
     unsafe { OleSetClipboard(&data_obj) }
         .map_err(|e| format!("OleSetClipboard failed: {e}"))?;
     Ok(())
+}
+
+/// Fast O(1) check whether `CF_HDROP` is currently available on the clipboard without
+/// invoking `OleGetClipboard` or materializing delayed/virtual data objects.
+pub fn has_clipboard_paths() -> bool {
+    unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() }
 }
 
 /// Flushes the current OLE clipboard data object so copied formats remain available after exit.
