@@ -1,7 +1,7 @@
 import AppKit
 import MacExplorerCore
 
-final class ExplorerAppDelegate: NSObject, NSApplicationDelegate {
+final class ExplorerAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private let initialLocation: Location
     private let smokeExitMs: Int?
     private var ipcServer: ExplorerIpcServer?
@@ -46,10 +46,39 @@ final class ExplorerAppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Menu Actions
 
     private var activeWC: ExplorerWindowController? {
-        if let key = NSApp.keyWindow?.windowController as? ExplorerWindowController {
-            return key
+        NSApp.keyWindow?.windowController as? ExplorerWindowController
+    }
+
+    private var isEditingText: Bool {
+        NSApp.keyWindow?.firstResponder is NSText
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        switch menuItem.action {
+        case #selector(menuNewWindow(_:)), #selector(menuReportBug(_:)):
+            return true
+        case #selector(menuCloseTab(_:)):
+            return NSApp.keyWindow != nil
+        case #selector(menuNewFolder(_:)),
+             #selector(menuRename(_:)),
+             #selector(menuMoveToTrash(_:)),
+             #selector(menuDeleteImmediately(_:)),
+             #selector(menuUp(_:)):
+            return activeWC != nil && !isEditingText
+        case #selector(menuNewTab(_:)),
+             #selector(menuFocusAddress(_:)),
+             #selector(menuFocusSearch(_:)),
+             #selector(menuRefresh(_:)),
+             #selector(menuToggleDetailsPane(_:)),
+             #selector(menuToggleHidden(_:)),
+             #selector(menuViewDetails(_:)),
+             #selector(menuViewLargeIcons(_:)),
+             #selector(menuBack(_:)),
+             #selector(menuForward(_:)):
+            return activeWC != nil
+        default:
+            return true
         }
-        return ExplorerAppState.shared.windows.first
     }
 
     @objc private func menuNewTab(_ sender: Any?) {
@@ -61,22 +90,30 @@ final class ExplorerAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func menuCloseTab(_ sender: Any?) {
-        activeWC?.closeActiveTab()
+        if let wc = NSApp.keyWindow?.windowController as? ExplorerWindowController {
+            wc.closeActiveTab()
+        } else {
+            NSApp.keyWindow?.performClose(sender)
+        }
     }
 
     @objc private func menuNewFolder(_ sender: Any?) {
+        guard !isEditingText else { return }
         activeWC?.triggerCommand(.newFolder)
     }
 
     @objc private func menuRename(_ sender: Any?) {
+        guard !isEditingText else { return }
         activeWC?.triggerCommand(.rename)
     }
 
     @objc private func menuMoveToTrash(_ sender: Any?) {
+        guard !isEditingText else { return }
         activeWC?.triggerCommand(.delete(permanent: false))
     }
 
     @objc private func menuDeleteImmediately(_ sender: Any?) {
+        guard !isEditingText else { return }
         activeWC?.triggerCommand(.delete(permanent: true))
     }
 
@@ -117,6 +154,7 @@ final class ExplorerAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func menuUp(_ sender: Any?) {
+        guard !isEditingText else { return }
         activeWC?.goUp()
     }
 

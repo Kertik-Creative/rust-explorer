@@ -267,6 +267,60 @@ runTest("FileOps unique name, folder/file create, copy, move, rename, delete") {
     check(!fm.fileExists(atPath: t1.path), "t1 deleted")
 }
 
+runTest("FileOps self/descendant copy/move guard & rename validation") {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent("MacExplorerGuardTest_\(UUID().uuidString)", isDirectory: true)
+    let parentDir = root.appendingPathComponent("ParentFolder", isDirectory: true)
+    let childDir = parentDir.appendingPathComponent("ChildFolder", isDirectory: true)
+    let sampleFile = parentDir.appendingPathComponent("sample.txt")
+    try fm.createDirectory(at: childDir, withIntermediateDirectories: true)
+    try Data("abc".utf8).write(to: sampleFile)
+    defer { try? fm.removeItem(at: root) }
+
+    var threwCopySelf = false
+    do {
+        _ = try FileOps.copyItems([parentDir], to: parentDir)
+    } catch {
+        threwCopySelf = true
+    }
+    check(threwCopySelf, "copying folder into itself is rejected")
+
+    var threwCopyChild = false
+    do {
+        _ = try FileOps.copyItems([parentDir], to: childDir)
+    } catch {
+        threwCopyChild = true
+    }
+    check(threwCopyChild, "copying folder into descendant is rejected")
+
+    var threwMoveSelf = false
+    do {
+        _ = try FileOps.moveItems([parentDir], to: parentDir)
+    } catch {
+        threwMoveSelf = true
+    }
+    check(threwMoveSelf, "moving folder into itself is rejected")
+
+    var threwMoveChild = false
+    do {
+        _ = try FileOps.moveItems([parentDir], to: childDir)
+    } catch {
+        threwMoveChild = true
+    }
+    check(threwMoveChild, "moving folder into descendant is rejected")
+
+    for invalidName in ["", "   ", ".", "..", "bad/name", "bad\0name"] {
+        var threwRename = false
+        do {
+            _ = try FileOps.renameItem(at: sampleFile, to: invalidName)
+        } catch {
+            threwRename = true
+        }
+        check(threwRename, "renameItem rejects invalid name '\(invalidName)'")
+    }
+    check(fm.fileExists(atPath: sampleFile.path), "sampleFile still exists after rejected renames")
+}
+
 // MARK: - 6. BugReport & DiagnosticLog Tests
 
 runTest("DiagnosticLog ring buffer and thread safety") {
@@ -364,6 +418,58 @@ runTest("BugReportBuilder.githubIssueURL") {
         let bodyItem = comps?.queryItems?.first(where: { $0.name == "body" })?.value
         checkEqual(titleItem, "[Bug] Crash on rename", "title query param preserved")
         checkEqual(bodyItem, "Steps to reproduce:\n1. Rename file", "body query param preserved")
+    }
+}
+
+runTest("BugReportBuilder path redaction and fence closure") {
+    let home = NSHomeDirectory()
+    let raw = "Home=\(home)/Documents Other=/Users/alice/Desktop/notes.txt Exact='\(home)'"
+    let redacted = BugReportBuilder.redactPaths(raw)
+    check(!redacted.contains("/Users/alice"), "other username redacted")
+    if home.hasPrefix("/Users/") {
+        check(!redacted.contains(home), "home path redacted")
+    }
+    check(redacted.contains("~/Documents"), "home subpath replaced with ~")
+    check(redacted.contains("/Users/<redacted>/Desktop/notes.txt"), "other user path replaced with /Users/<redacted>")
+
+    let summary = BugReportStateSummary(
+        tabCount: 1,
+        activeViewMode: "Details",
+        sortColumn: "Name",
+        sortOrder: "Ascending",
+        itemCount: 3,
+        activeLocation: "\(home)/Projects",
+        lastCrashReport: "Crashed accessing /Users/bob/Library/foo"
+    )
+    let logs = ["[2026-12-18T17:00:00Z] Error opening '\(home)/Secret' and '/Users/carol/Private'"]
+    let report = BugReportBuilder.formatMarkdownReport(
+        title: "Privacy check",
+        category: .bug,
+        description: "Test redaction",
+        includeDiagnostics: true,
+        includeLogs: true,
+        stateSummary: summary,
+        logs: logs
+    )
+    check(report.contains("`~/Projects`"), "activeLocation redacted")
+    check(report.contains("/Users/<redacted>/Library/foo"), "lastCrashReport redacted")
+    check(report.contains("'~/Secret'"), "home path in logs redacted")
+    check(report.contains("'/Users/<redacted>/Private'"), "other user path in logs redacted")
+    check(!report.contains("/Users/bob"), "bob not leaked")
+    check(!report.contains("/Users/carol"), "carol not leaked")
+
+    let longFenceBody = "Intro\n```\n" + String(repeating: "log line\n", count: 900) + "```\n"
+    let truncatedURL = BugReportBuilder.githubIssueURL(title: "Long", body: longFenceBody)
+    check(truncatedURL != nil, "truncated GitHub issue URL built")
+    if let truncatedURL = truncatedURL,
+       let comps = URLComponents(url: truncatedURL, resolvingAgainstBaseURL: false),
+       let bodyParam = comps.queryItems?.first(where: { $0.name == "body" })?.value {
+        let fenceCount = bodyParam.components(separatedBy: "```").count - 1
+        checkEqual(fenceCount % 2, 0, "open triple-backtick code fence closed before truncation notice")
+        check(
+            bodyParam.contains("```\n\n[Truncated due to URL length limit"),
+            "truncation notice appears after closing fence"
+        )
     }
 }
 

@@ -259,6 +259,7 @@ final class ExplorerWindowController: NSWindowController,
             backing: .buffered,
             defer: false
         )
+        win.isReleasedWhenClosed = false
         win.titlebarAppearsTransparent = true
         win.titleVisibility = .hidden
         win.minSize = NSSize(width: 680, height: 420)

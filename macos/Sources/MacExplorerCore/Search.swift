@@ -167,6 +167,10 @@ public enum SearchEngine {
                         }
                         let (dirURL, relPrefix) = dirQueue[cursor]
                         cursor += 1
+                        if cursor > 1024 {
+                            dirQueue.removeFirst(cursor)
+                            cursor = 0
+                        }
                         activeWorkers += 1
                         queueLock.unlock()
 

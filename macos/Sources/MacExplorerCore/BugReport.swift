@@ -156,6 +156,23 @@ public enum BugReportBuilder {
         _ = try? saveCrashReport(report, to: directory)
     }
 
+    public static func redactPaths(_ text: String) -> String {
+        var result = text
+        let home = NSHomeDirectory()
+        if !home.isEmpty && home != "/" {
+            let escapedHome = NSRegularExpression.escapedPattern(for: home)
+            if let homeRegex = try? NSRegularExpression(pattern: "\(escapedHome)(?=$|[/\\s'\"`),:;])", options: []) {
+                let range = NSRange(result.startIndex..<result.endIndex, in: result)
+                result = homeRegex.stringByReplacingMatches(in: result, options: [], range: range, withTemplate: "~")
+            }
+        }
+        if let usersRegex = try? NSRegularExpression(pattern: #"/Users/[^/\s`'"]+"#, options: []) {
+            let range = NSRange(result.startIndex..<result.endIndex, in: result)
+            result = usersRegex.stringByReplacingMatches(in: result, options: [], range: range, withTemplate: "/Users/<redacted>")
+        }
+        return result
+    }
+
     public static func formatDiagnosticsSection(stateSummary: BugReportStateSummary) -> String {
         var lines: [String] = [
             "- **App:** \(appName) \(appVersion)",
@@ -167,20 +184,20 @@ public enum BugReportBuilder {
             "- **Item Count:** \(stateSummary.itemCount)"
         ]
         if let loc = stateSummary.activeLocation, !loc.isEmpty {
-            lines.append("- **Active Location:** `\(loc)`")
+            lines.append("- **Active Location:** `\(redactPaths(loc))`")
         }
         if let crash = stateSummary.lastCrashReport, !crash.isEmpty {
             lines.append("")
             lines.append("### Last Recorded Crash")
             lines.append("```")
-            lines.append(crash)
+            lines.append(redactPaths(crash))
             lines.append("```")
         }
         return lines.joined(separator: "\n")
     }
 
     public static func formatLogsSection(_ logs: [String]) -> String {
-        let content = logs.isEmpty ? "(no recent logs)" : logs.joined(separator: "\n")
+        let content = logs.isEmpty ? "(no recent logs)" : logs.map { redactPaths($0) }.joined(separator: "\n")
         return """
         ```
         \(content)
@@ -272,7 +289,11 @@ public enum BugReportBuilder {
         let maxBodyLength = 6000
         let safeBody: String
         if body.count > maxBodyLength {
-            let prefix = String(body.prefix(maxBodyLength))
+            var prefix = String(body.prefix(maxBodyLength))
+            let fenceCount = prefix.components(separatedBy: "```").count - 1
+            if fenceCount % 2 == 1 {
+                prefix += "\n```"
+            }
             safeBody = prefix + "\n\n[Truncated due to URL length limit — please paste the full report from clipboard or saved file]"
         } else {
             safeBody = body

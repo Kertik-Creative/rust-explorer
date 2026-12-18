@@ -15,7 +15,9 @@ final class IconThumbCache {
     }
 
     func icon(for url: URL, isDir: Bool, size: CGFloat) -> NSImage {
-        let key = "\(isDir ? "DIR" : url.pathExtension.lowercased())|\(Int(size))" as NSString
+        let ext = url.pathExtension.lowercased()
+        let keyPart = (isDir || ext == "app") ? "PATH:\(url.path)" : "EXT:\(ext)"
+        let key = "\(keyPart)|\(Int(size))" as NSString
         if let cached = iconCache.object(forKey: key) {
             return cached
         }

@@ -11,8 +11,8 @@ final class NavPaneView: NSView {
 
     weak var delegate: NavPaneDelegate?
     var activeLocation: Location = .home { didSet { needsDisplay = true } }
-    var volumes: [VolumeInfo] = [] { didSet { rebuildRows(); needsDisplay = true } }
-    var pinnedFolders: [URL] = [] { didSet { rebuildRows(); needsDisplay = true } }
+    var volumes: [VolumeInfo] = [] { didSet { rebuildTree() } }
+    var pinnedFolders: [URL] = [] { didSet { rebuildTree() } }
 
     private final class TreeNode {
         let id: String
@@ -64,6 +64,44 @@ final class NavPaneView: NSView {
     }
 
     func rebuildTree() {
+        var expandedIDs = Set<String>()
+        var loadedChildrenByID: [String: [TreeNode]] = [:]
+        func collectState(_ node: TreeNode) {
+            if node.expanded {
+                expandedIDs.insert(node.id)
+            }
+            if node.childrenLoaded && !node.children.isEmpty {
+                loadedChildrenByID[node.id] = node.children
+            }
+            for c in node.children {
+                collectState(c)
+            }
+        }
+        if !roots.isEmpty {
+            for r in roots { collectState(r) }
+        } else {
+            expandedIDs.insert("sec:qa")
+            expandedIDs.insert("sec:pc")
+        }
+
+        func makeExpandableNode(id: String, title: String, symbol: String, location: Location?, depth: Int, volume: VolumeInfo? = nil) -> TreeNode {
+            let node = TreeNode(
+                id: id,
+                title: title,
+                symbol: symbol,
+                location: location,
+                depth: depth,
+                expanded: expandedIDs.contains(id),
+                childrenLoaded: false,
+                volume: volume
+            )
+            if let prevChildren = loadedChildrenByID[id] {
+                node.children = prevChildren
+                node.childrenLoaded = true
+            }
+            return node
+        }
+
         let homeDir = URL(fileURLWithPath: NSHomeDirectory())
         let known: [(String, String, String)] = [
             ("Desktop", "menubar.dock.rectangle", "Desktop"),
@@ -74,23 +112,23 @@ final class NavPaneView: NSView {
             ("Movies", "film", "Movies"),
         ]
 
-        let qaNode = TreeNode(id: "sec:qa", title: "Quick access", symbol: "star.fill", location: nil, depth: 0, expanded: true)
+        let qaNode = TreeNode(id: "sec:qa", title: "Quick access", symbol: "star.fill", location: nil, depth: 0, expanded: expandedIDs.contains("sec:qa"))
         var seenPaths = Set<String>()
         for (title, sym, sub) in known {
             let u = homeDir.appendingPathComponent(sub, isDirectory: true)
             seenPaths.insert(u.standardizedFileURL.path)
-            qaNode.children.append(TreeNode(id: "qa:\(sub)", title: title, symbol: sym, location: .path(u), depth: 1, expanded: false, childrenLoaded: false))
+            qaNode.children.append(makeExpandableNode(id: "qa:\(sub)", title: title, symbol: sym, location: .path(u), depth: 1))
         }
         for p in pinnedFolders {
             let sp = p.standardizedFileURL.path
             if seenPaths.insert(sp).inserted {
-                qaNode.children.append(TreeNode(id: "pin:\(sp)", title: p.lastPathComponent, symbol: "folder.fill", location: .path(p), depth: 1, expanded: false, childrenLoaded: false))
+                qaNode.children.append(makeExpandableNode(id: "pin:\(sp)", title: p.lastPathComponent, symbol: "folder.fill", location: .path(p), depth: 1))
             }
         }
 
-        let pcNode = TreeNode(id: "sec:pc", title: "This Mac", symbol: "desktopcomputer", location: .thisPc, depth: 0, expanded: true)
+        let pcNode = TreeNode(id: "sec:pc", title: "This Mac", symbol: "desktopcomputer", location: .thisPc, depth: 0, expanded: expandedIDs.contains("sec:pc"))
         for v in volumes {
-            pcNode.children.append(TreeNode(id: "vol:\(v.url.path)", title: v.name, symbol: "internaldrive", location: .path(v.url), depth: 1, expanded: false, childrenLoaded: false, volume: v))
+            pcNode.children.append(makeExpandableNode(id: "vol:\(v.url.path)", title: v.name, symbol: "internaldrive", location: .path(v.url), depth: 1, volume: v))
         }
 
         var list: [TreeNode] = [
@@ -99,7 +137,7 @@ final class NavPaneView: NSView {
         ]
         let icloud = homeDir.appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs", isDirectory: true)
         if FileManager.default.fileExists(atPath: icloud.path) {
-            list.append(TreeNode(id: "root:icloud", title: "iCloud Drive", symbol: "icloud", location: .path(icloud), depth: 0, expanded: false, childrenLoaded: false))
+            list.append(makeExpandableNode(id: "root:icloud", title: "iCloud Drive", symbol: "icloud", location: .path(icloud), depth: 0))
         }
         list.append(pcNode)
         list.append(TreeNode(id: "root:trash", title: "Trash", symbol: "trash", location: .recycleBin, depth: 0))
