@@ -1,6 +1,6 @@
 # Rust Explorer
 
-A fast, pure-Rust File Explorer alternative for Windows 11 built directly on Win32, Direct2D/DirectWrite, DWM Mica Alt, and Windows Shell APIs—with no WebView2, HTML/JS, or `tokio`.
+A fast, native File Explorer alternative for **Windows 11** (pure Rust on Win32, Direct2D/DirectWrite, DWM Mica Alt, and Windows Shell APIs) and **macOS 14+** (native Swift/AppKit under `macos/`)—with no WebView2, HTML/JS, or Electron.
 
 ## Features
 
@@ -46,6 +46,24 @@ cargo build --release --bin rust-explorer
 
 # Build the self-extracting Windows installer (requires rust-explorer.exe built above)
 cargo build --release --features installer --bin rust-explorer-setup
+```
+
+## macOS Version (`macos/`)
+
+A native Swift/AppKit port (**Mac Explorer**) targeting macOS 14+ lives under `macos/`:
+
+- **Native macOS UI:** Transparent titlebar tab strip with drag reorder & tear-off into new windows, breadcrumb navigation bar with sibling dropdowns & `Tab` autocomplete, command bar, resizable sidebar (Quick Access, volumes with capacity bars, Trash), Home / This Mac overview, and toggleable Details pane (`⌥⇧P`).
+- **Fast Core & Finder Integration:** Virtualized 7-mode viewport (`Details`, `List`, `Tiles`, `Small`/`Medium`/`Large`/`Extra Large Icons`), `QLThumbnailGenerator` async thumbnails, Quick Look (`QLPreviewPanel`), Finder drag-and-drop, natural sorting, multi-threaded recursive search (`ext:`, `kind:`, `size:`), `FSEvents` live directory watching, and single-instance Unix socket IPC.
+- **Built-in Bug Reporter (`⌘⌥B` / Help → Report a Bug…):** Thread-safe diagnostic ring buffer, uncaught exception crash capture (`~/Library/Logs/MacExplorer/last-crash.txt`), automatic home-path redaction, Markdown export, and GitHub issue pre-fill.
+- **Download:** Grab `Mac.Explorer.Installer.pkg` or `mac-explorer-setup` from [Releases](https://github.com/Kertik-Creative/rust-explorer/releases) (unsigned ad-hoc builds; if Gatekeeper warns on download, use **System Settings → Privacy & Security → Open Anyway** or `xattr -dr com.apple.quarantine <file>`).
+
+### Building & Testing on macOS
+
+```zsh
+cd macos
+swift run MacExplorerSelfTest
+./package_app.sh
+./installer/build_installer.sh
 ```
 
 ## Disclaimer
