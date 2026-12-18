@@ -6,8 +6,8 @@ use std::thread::{self, JoinHandle};
 
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_BROKEN_PIPE, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE,
-    INVALID_HANDLE_VALUE,
+    CloseHandle, GetLastError, ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_BUSY,
+    ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE, FILE_SHARE_NONE,
@@ -179,10 +179,15 @@ fn run_pipe_server(
             Ok(()) => true,
             Err(_) => {
                 let err = unsafe { GetLastError() };
-                err == ERROR_PIPE_CONNECTED
+                err == ERROR_PIPE_CONNECTED || err == ERROR_NO_DATA
             }
         };
         if !connected {
+            if !shutdown.load(Ordering::Acquire) {
+                unsafe {
+                    let _ = DisconnectNamedPipe(pipe.0);
+                }
+            }
             continue;
         }
 
@@ -274,5 +279,87 @@ mod tests {
             .recv_timeout(Duration::from_secs(3))
             .expect("server callback should receive None");
         assert_eq!(received_none, None);
+    }
+
+    #[test]
+    fn test_ipc_named_pipe_handles_fast_client_disconnect_without_timeout() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+
+        for iter in 0..25 {
+            let pipe_name = format!(
+                r"\\.\pipe\rust-explorer-fast-disconnect-{}-{nonce}-{iter}",
+                std::process::id()
+            );
+            let (tx, rx) = mpsc::channel::<Option<PathBuf>>();
+            let _server = start_ipc_server_on(
+                &pipe_name,
+                Box::new(move |incoming| {
+                    let _ = tx.send(incoming);
+                }),
+            );
+
+            let expected = PathBuf::from(format!(r"C:\Windows\System32\item_{iter}"));
+            let payload = serde_json::to_vec(&IpcOpenMessage {
+                path: Some(expected.clone()),
+            })
+            .expect("serialize IPC payload");
+
+            let wide = to_wide_null(OsStr::new(&pipe_name));
+            let client_handle = unsafe {
+                CreateFileW(
+                    PCWSTR(wide.as_ptr()),
+                    FILE_GENERIC_WRITE.0,
+                    FILE_SHARE_NONE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    None,
+                )
+            }
+            .expect("direct client CreateFileW should succeed");
+            let client = OwnedHandle(client_handle);
+            let mut written: u32 = 0;
+            unsafe { WriteFile(client.0, Some(&payload), Some(&mut written), None) }
+                .expect("direct client WriteFile should succeed");
+            assert_eq!(written as usize, payload.len());
+            // Immediately close client handle before server may reach ConnectNamedPipe.
+            drop(client);
+
+            let received = rx
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap_or_else(|err| {
+                    panic!("iteration {iter}: server callback should receive path: {err:?}")
+                });
+            assert_eq!(received, Some(expected));
+        }
+
+        // Also verify rapid consecutive sends on a single server instance.
+        let rapid_pipe = format!(
+            r"\\.\pipe\rust-explorer-rapid-loop-{}-{nonce}",
+            std::process::id()
+        );
+        let (tx, rx) = mpsc::channel::<Option<PathBuf>>();
+        let _server = start_ipc_server_on(
+            &rapid_pipe,
+            Box::new(move |incoming| {
+                let _ = tx.send(incoming);
+            }),
+        );
+        for iter in 0..25 {
+            let expected = PathBuf::from(format!(r"C:\Windows\System32\rapid_{iter}"));
+            assert!(
+                try_send_ipc_open_to(&rapid_pipe, Some(&expected)),
+                "rapid iteration {iter}: try_send_ipc_open_to should succeed"
+            );
+            let received = rx
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap_or_else(|err| {
+                    panic!("rapid iteration {iter}: server callback should receive path: {err:?}")
+                });
+            assert_eq!(received, Some(expected));
+        }
     }
 }
