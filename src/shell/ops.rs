@@ -8,8 +8,9 @@ use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 use windows::Win32::UI::Shell::{
     FileOperation, IFileOperation, IShellItem, SHCreateItemFromParsingName, ShellExecuteExW,
-    FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR, FOF_NOERRORUI,
-    FOF_SILENT, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW,
+    FILEOPERATION_FLAGS, FOFX_RECYCLEONDELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
+    FOF_NOCONFIRMMKDIR, FOF_NOERRORUI, FOF_RENAMEONCOLLISION, FOF_SILENT, FOF_WANTNUKEWARNING,
+    SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -23,15 +24,43 @@ fn create_shell_item(path: &Path) -> Result<IShellItem, String> {
         .map_err(|e| format!("SHCreateItemFromParsingName({}) failed: {e}", path.display()))
 }
 
-fn build_file_op_flags(silent: bool, allow_undo: bool) -> FILEOPERATION_FLAGS {
+fn build_file_op_flags(
+    silent: bool,
+    recycle: bool,
+    rename_on_collision: bool,
+) -> FILEOPERATION_FLAGS {
     let mut flags = FOF_NOCONFIRMMKDIR;
-    if allow_undo {
-        flags |= FOF_ALLOWUNDO;
+    if recycle {
+        flags |= FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE;
+        if !silent {
+            flags |= FOF_WANTNUKEWARNING;
+        }
+    }
+    if rename_on_collision {
+        flags |= FOF_RENAMEONCOLLISION;
     }
     if silent {
         flags |= FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI;
     }
     flags
+}
+
+fn normalize_dir_key(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    let trimmed = if s.len() > 3 {
+        s.trim_end_matches(['\\', '/'])
+    } else {
+        s.as_ref()
+    };
+    trimmed.to_ascii_lowercase()
+}
+
+fn has_same_parent_dest(sources: &[PathBuf], dest_dir: &Path) -> bool {
+    let dest_key = normalize_dir_key(dest_dir);
+    sources.iter().any(|src| {
+        src.parent()
+            .is_some_and(|parent| normalize_dir_key(parent) == dest_key)
+    })
 }
 
 fn create_file_operation(hwnd: HWND, flags: FILEOPERATION_FLAGS) -> Result<IFileOperation, String> {
@@ -54,6 +83,7 @@ pub fn guard_location_for_file_op(location: &Location) -> Result<&Path, String> 
 /// Opens a file, folder, or executes a shell verb (e.g., `"properties"`, `"runas"`, `"edit"`) via `ShellExecuteExW`.
 pub fn shell_open_path(hwnd: HWND, path: &Path, verb: Option<&str>) -> Result<(), String> {
     ensure_filesystem_path(path)?;
+    let _com = StaComGuard::init()?;
     let wide_path = to_wide_null(path.as_os_str());
     let wide_verb = verb.map(|v| to_wide_null(OsStr::new(v)));
 
@@ -76,6 +106,7 @@ pub fn shell_open_path(hwnd: HWND, path: &Path, verb: Option<&str>) -> Result<()
 
 /// Opens Windows Network Places (`shell:NetworkPlacesFolder`) in Windows Explorer.
 pub fn shell_open_network(hwnd: HWND) -> Result<(), String> {
+    let _com = StaComGuard::init()?;
     let mut sei = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_INVOKEIDLIST,
@@ -125,6 +156,7 @@ fn format_wt_params(dir: &Path) -> String {
 /// Opens Windows Terminal (`wt.exe`) in `dir`, falling back to `powershell.exe` if unavailable.
 pub fn shell_open_terminal(hwnd: HWND, dir: &Path) -> Result<(), String> {
     ensure_filesystem_path(dir)?;
+    let _com = StaComGuard::init()?;
     let wide_dir = to_wide_null(dir.as_os_str());
     let wt_params = format_wt_params(dir);
     let wide_wt_params = to_wide_null(OsStr::new(&wt_params));
@@ -168,9 +200,10 @@ pub fn op_copy_items(
     if sources.is_empty() {
         return Ok(());
     }
-    let _com = StaComGuard::init().ok();
+    let _com = StaComGuard::init()?;
     let dest_item = create_shell_item(dest_dir)?;
-    let op = create_file_operation(hwnd, build_file_op_flags(silent, true))?;
+    let same_folder = has_same_parent_dest(sources, dest_dir);
+    let op = create_file_operation(hwnd, build_file_op_flags(silent, true, same_folder))?;
 
     for src in sources {
         let src_item = create_shell_item(src)?;
@@ -192,9 +225,9 @@ pub fn op_move_items(
     if sources.is_empty() {
         return Ok(());
     }
-    let _com = StaComGuard::init().ok();
+    let _com = StaComGuard::init()?;
     let dest_item = create_shell_item(dest_dir)?;
-    let op = create_file_operation(hwnd, build_file_op_flags(silent, true))?;
+    let op = create_file_operation(hwnd, build_file_op_flags(silent, true, false))?;
 
     for src in sources {
         let src_item = create_shell_item(src)?;
@@ -214,10 +247,10 @@ pub fn op_rename_item(
     silent: bool,
 ) -> Result<(), String> {
     validate_filename(new_name).map_err(|e| e.to_string())?;
-    let _com = StaComGuard::init().ok();
+    let _com = StaComGuard::init()?;
     let shell_item = create_shell_item(item)?;
     let wide_name = to_wide_null(OsStr::new(new_name));
-    let op = create_file_operation(hwnd, build_file_op_flags(silent, true))?;
+    let op = create_file_operation(hwnd, build_file_op_flags(silent, true, false))?;
 
     unsafe { op.RenameItem(&shell_item, PCWSTR(wide_name.as_ptr()), None) }
         .map_err(|e| format!("IFileOperation::RenameItem({}) failed: {e}", item.display()))?;
@@ -236,8 +269,8 @@ pub fn op_delete_items(
     if paths.is_empty() {
         return Ok(());
     }
-    let _com = StaComGuard::init().ok();
-    let op = create_file_operation(hwnd, build_file_op_flags(silent, !permanent))?;
+    let _com = StaComGuard::init()?;
+    let op = create_file_operation(hwnd, build_file_op_flags(silent, !permanent, false))?;
 
     for path in paths {
         let shell_item = create_shell_item(path)?;
@@ -257,10 +290,10 @@ pub fn op_new_folder(
     silent: bool,
 ) -> Result<(), String> {
     validate_filename(name).map_err(|e| e.to_string())?;
-    let _com = StaComGuard::init().ok();
+    let _com = StaComGuard::init()?;
     let parent_item = create_shell_item(parent)?;
     let wide_name = to_wide_null(OsStr::new(name));
-    let op = create_file_operation(hwnd, build_file_op_flags(silent, true))?;
+    let op = create_file_operation(hwnd, build_file_op_flags(silent, true, false))?;
 
     unsafe {
         op.NewItem(
@@ -381,5 +414,30 @@ mod tests {
             let args = parse_win32_cmdline(&format!("wt.exe {params}"));
             assert_eq!(args, vec!["wt.exe", "-d", raw]);
         }
+    }
+
+    #[test]
+    fn test_build_file_op_flags_recycle_and_same_folder_collision() {
+        let recycle_interactive = build_file_op_flags(false, true, false);
+        assert_ne!(recycle_interactive & FOF_ALLOWUNDO, FILEOPERATION_FLAGS(0));
+        assert_ne!(recycle_interactive & FOFX_RECYCLEONDELETE, FILEOPERATION_FLAGS(0));
+        assert_ne!(recycle_interactive & FOF_WANTNUKEWARNING, FILEOPERATION_FLAGS(0));
+
+        let permanent_silent = build_file_op_flags(true, false, false);
+        assert_eq!(permanent_silent & FOF_ALLOWUNDO, FILEOPERATION_FLAGS(0));
+        assert_eq!(permanent_silent & FOFX_RECYCLEONDELETE, FILEOPERATION_FLAGS(0));
+        assert_eq!(permanent_silent & FOF_WANTNUKEWARNING, FILEOPERATION_FLAGS(0));
+
+        let same_copy = build_file_op_flags(false, true, true);
+        assert_ne!(same_copy & FOF_RENAMEONCOLLISION, FILEOPERATION_FLAGS(0));
+
+        assert!(has_same_parent_dest(
+            &[PathBuf::from(r"C:\Temp\file.txt")],
+            Path::new(r"c:\temp\")
+        ));
+        assert!(!has_same_parent_dest(
+            &[PathBuf::from(r"C:\Temp\file.txt")],
+            Path::new(r"C:\Other")
+        ));
     }
 }

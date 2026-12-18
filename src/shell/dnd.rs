@@ -133,7 +133,9 @@ impl IDropTarget_Impl for ExplorerDropTarget_Impl {
             unsafe {
                 *pdweffect = effect;
             }
-            (self.callback)(paths, POINT { x: pt.x, y: pt.y }, effect.0);
+            if effect != DROPEFFECT_NONE {
+                (self.callback)(paths, POINT { x: pt.x, y: pt.y }, effect.0);
+            }
         } else {
             unsafe {
                 *pdweffect = DROPEFFECT_NONE;
@@ -251,5 +253,40 @@ mod tests {
             choose_drop_effect(MK_CONTROL, allowed),
             DROPEFFECT_COPY
         );
+    }
+
+    #[test]
+    fn test_drop_target_skips_callback_when_effect_none() {
+        use std::sync::atomic::AtomicUsize;
+        use windows::Win32::System::Com::IDataObject;
+        use crate::shell::clipboard::{create_shell_data_object, ClipboardEffect};
+        use crate::shell::StaComGuard;
+
+        let _com = StaComGuard::init().expect("STA COM init");
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let calls_cb = std::sync::Arc::clone(&calls);
+        let target: IDropTarget = ExplorerDropTarget {
+            callback: Box::new(move |_, _, _| {
+                calls_cb.fetch_add(1, Ordering::Relaxed);
+            }),
+            accepts_drop: AtomicBool::new(false),
+            last_effect: AtomicU32::new(DROPEFFECT_NONE.0),
+        }
+        .into();
+
+        let data_obj: IDataObject = create_shell_data_object(
+            &[PathBuf::from(r"C:\Windows\System32\notepad.exe")],
+            ClipboardEffect::Copy,
+        )
+        .expect("data object");
+        let mut effect = DROPEFFECT_NONE;
+        let pt = POINTL { x: 10, y: 10 };
+        unsafe {
+            target
+                .Drop(&data_obj, MODIFIERKEYS_FLAGS(0), pt, &mut effect)
+                .expect("Drop should succeed");
+        }
+        assert_eq!(effect, DROPEFFECT_NONE);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
 }

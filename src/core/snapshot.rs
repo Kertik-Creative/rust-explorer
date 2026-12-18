@@ -127,20 +127,20 @@ impl BitAnd for EntryFlags {
 /// Fixed-size metadata record for a single file or directory inside a [`DirSnapshot`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileEntry {
-    pub name_off: u32,
-    pub name_len: u16,
-    pub ext_off: u32,
-    pub ext_len: u16,
-    pub utf16_off: u32,
-    pub utf16_len: u16,
     pub size: u64,
     pub modified_ft: u64,
     pub created_ft: u64,
+    pub name_off: u32,
+    pub ext_off: u32,
+    pub utf16_off: u32,
+    pub rel_path_off: u32,
+    pub rel_path_len: u32,
     pub attributes: u32,
     pub icon_index: i32,
+    pub name_len: u16,
+    pub ext_len: u16,
+    pub utf16_len: u16,
     pub flags: EntryFlags,
-    pub rel_path_off: u32,
-    pub rel_path_len: u16,
 }
 
 /// Contiguous packed-arena snapshot of directory entries and string slabs.
@@ -224,28 +224,28 @@ impl DirSnapshot {
             let off = u32::try_from(self.utf8_slab.len())
                 .expect("UTF-8 slab exceeded u32::MAX");
             let rel_bytes = rel_path.as_bytes();
-            let len = u16::try_from(rel_bytes.len())
-                .expect("relative path exceeded u16::MAX bytes");
+            let len = u32::try_from(rel_bytes.len())
+                .expect("relative path exceeded u32::MAX bytes");
             self.utf8_slab.extend_from_slice(rel_bytes);
             (off, len)
         };
 
         let idx = self.entries.len();
         self.entries.push(FileEntry {
-            name_off,
-            name_len,
-            ext_off,
-            ext_len,
-            utf16_off,
-            utf16_len,
             size,
             modified_ft,
             created_ft,
-            attributes,
-            icon_index,
-            flags,
+            name_off,
+            ext_off,
+            utf16_off,
             rel_path_off,
             rel_path_len,
+            attributes,
+            icon_index,
+            name_len,
+            ext_len,
+            utf16_len,
+            flags,
         });
         idx
     }
@@ -256,14 +256,14 @@ impl DirSnapshot {
     }
 
     #[inline]
-    fn slice_bytes(&self, off: u32, len: u16) -> &[u8] {
+    fn slice_bytes(&self, off: u32, len: u32) -> &[u8] {
         let start = off as usize;
-        let end = start + usize::from(len);
+        let end = start + len as usize;
         &self.utf8_slab[start..end]
     }
 
     #[inline]
-    fn slice_utf8(&self, off: u32, len: u16) -> &str {
+    fn slice_utf8(&self, off: u32, len: u32) -> &str {
         std::str::from_utf8(self.slice_bytes(off, len))
             .expect("DirSnapshot utf8_slab invariant violated")
     }
@@ -271,13 +271,13 @@ impl DirSnapshot {
     #[inline]
     pub fn name_bytes(&self, idx: usize) -> &[u8] {
         let e = &self.entries[idx];
-        self.slice_bytes(e.name_off, e.name_len)
+        self.slice_bytes(e.name_off, u32::from(e.name_len))
     }
 
     #[inline]
     pub fn name_str(&self, idx: usize) -> &str {
         let e = &self.entries[idx];
-        self.slice_utf8(e.name_off, e.name_len)
+        self.slice_utf8(e.name_off, u32::from(e.name_len))
     }
 
     #[inline]
@@ -291,13 +291,13 @@ impl DirSnapshot {
     #[inline]
     pub fn ext_bytes(&self, idx: usize) -> &[u8] {
         let e = &self.entries[idx];
-        self.slice_bytes(e.ext_off, e.ext_len)
+        self.slice_bytes(e.ext_off, u32::from(e.ext_len))
     }
 
     #[inline]
     pub fn ext_str(&self, idx: usize) -> &str {
         let e = &self.entries[idx];
-        self.slice_utf8(e.ext_off, e.ext_len)
+        self.slice_utf8(e.ext_off, u32::from(e.ext_len))
     }
 
     #[inline]
@@ -556,5 +556,16 @@ mod tests {
         non_ascii_rel.push_entry("cafe.txt", "café\\cafe.txt", 10, 1, 1, 0x20, -1, EntryFlags::ARCHIVE);
         assert!(!non_ascii_rel.all_ascii());
         assert_eq!(non_ascii_rel.rel_path_bytes(0), "café\\cafe.txt".as_bytes());
+    }
+
+    #[test]
+    fn test_snapshot_rel_path_exceeding_u16_max() {
+        assert!(std::mem::size_of::<FileEntry>() <= 64);
+        let mut snap = DirSnapshot::new();
+        let long_rel = "あ".repeat(25_000); // 75,000 UTF-8 bytes (> u16::MAX)
+        assert!(long_rel.len() > u16::MAX as usize);
+        let idx = snap.push_entry("leaf.txt", &long_rel, 42, 1, 1, 0x20, -1, EntryFlags::ARCHIVE);
+        assert_eq!(snap.rel_path_str(idx), long_rel);
+        assert_eq!(snap.rel_path_bytes(idx), long_rel.as_bytes());
     }
 }

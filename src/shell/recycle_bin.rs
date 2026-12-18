@@ -96,7 +96,9 @@ fn open_recycle_bin_folder() -> Option<IShellFolder2> {
 
 /// Enumerates all items currently in the Windows Recycle Bin using `FOLDERID_RecycleBinFolder`.
 pub fn enumerate_recycle_bin() -> Vec<RecycleItem> {
-    let _com = StaComGuard::init().ok();
+    let Ok(_com) = StaComGuard::init() else {
+        return Vec::new();
+    };
     let Some(recycle_folder) = open_recycle_bin_folder() else {
         return Vec::new();
     };
@@ -194,7 +196,7 @@ fn invoke_recycle_verb(
     if items.is_empty() {
         return Ok(());
     }
-    let _com = StaComGuard::init().ok();
+    let _com = StaComGuard::init()?;
     let recycle_folder = open_recycle_bin_folder()
         .ok_or_else(|| "Failed to bind to Windows Recycle Bin shell folder.".to_string())?;
 
