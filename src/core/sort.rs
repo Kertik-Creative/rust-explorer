@@ -32,7 +32,7 @@ fn scan_ascii_digits(bytes: &[u8], start: usize) -> usize {
     end
 }
 
-fn cmp_natural_ascii(a: &[u8], b: &[u8]) -> Ordering {
+pub(crate) fn cmp_natural_bytes_ascii(a: &[u8], b: &[u8]) -> Ordering {
     let (mut ia, mut ib) = (0usize, 0usize);
     while ia < a.len() && ib < b.len() {
         if a[ia].is_ascii_digit() && b[ib].is_ascii_digit() {
@@ -86,11 +86,98 @@ fn cmp_natural_unicode(a: &str, b: &str) -> Ordering {
 
 /// Compares two strings using natural numeric ordering (Windows `StrCmpLogicalW` style).
 pub fn cmp_natural(a: &str, b: &str) -> Ordering {
-    if a.is_ascii() && b.is_ascii() {
-        cmp_natural_ascii(a.as_bytes(), b.as_bytes())
-    } else {
-        cmp_natural_unicode(a, b)
+    let (ba, bb) = (a.as_bytes(), b.as_bytes());
+    let (mut ia, mut ib) = (0usize, 0usize);
+    while ia < ba.len() && ib < bb.len() {
+        if ba[ia] >= 0x80 || bb[ib] >= 0x80 {
+            return cmp_natural_unicode(&a[ia..], &b[ib..]);
+        }
+        if ba[ia].is_ascii_digit() && bb[ib].is_ascii_digit() {
+            let ea = scan_ascii_digits(ba, ia);
+            let eb = scan_ascii_digits(bb, ib);
+            let ord = cmp_digit_runs(&ba[ia..ea], &bb[ib..eb]);
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            ia = ea;
+            ib = eb;
+        } else {
+            let ca = ba[ia].to_ascii_lowercase();
+            let cb = bb[ib].to_ascii_lowercase();
+            if ca != cb {
+                return ca.cmp(&cb);
+            }
+            ia += 1;
+            ib += 1;
+        }
     }
+    (ba.len() - ia).cmp(&(bb.len() - ib))
+}
+
+fn sort_view_indices<const ALL_ASCII: bool>(
+    snap: &DirSnapshot,
+    indices: &mut [u32],
+    col: SortColumn,
+    order: SortOrder,
+    folders_first: bool,
+) {
+    indices.sort_unstable_by(|&a_u32, &b_u32| {
+        let ia = a_u32 as usize;
+        let ib = b_u32 as usize;
+        let ea = snap.entry(ia);
+        let eb = snap.entry(ib);
+
+        if folders_first {
+            let dir_a = ea.flags.contains(EntryFlags::DIR);
+            let dir_b = eb.flags.contains(EntryFlags::DIR);
+            if dir_a != dir_b {
+                return dir_b.cmp(&dir_a);
+            }
+        }
+
+        let mut ord = match col {
+            SortColumn::Name => {
+                if ALL_ASCII {
+                    cmp_natural_bytes_ascii(snap.name_bytes(ia), snap.name_bytes(ib))
+                } else {
+                    cmp_natural(snap.name_str(ia), snap.name_str(ib))
+                }
+            }
+            SortColumn::DateModified | SortColumn::DateDeleted => ea.modified_ft.cmp(&eb.modified_ft),
+            SortColumn::ItemType => {
+                if ALL_ASCII {
+                    cmp_natural_bytes_ascii(snap.ext_bytes(ia), snap.ext_bytes(ib))
+                } else {
+                    cmp_natural(snap.ext_str(ia), snap.ext_str(ib))
+                }
+            }
+            SortColumn::Size => ea.size.cmp(&eb.size),
+            SortColumn::OriginalLocation => {
+                if ALL_ASCII {
+                    cmp_natural_bytes_ascii(snap.rel_path_bytes(ia), snap.rel_path_bytes(ib))
+                } else {
+                    cmp_natural(snap.rel_path_str(ia), snap.rel_path_str(ib))
+                }
+            }
+        };
+
+        if order == SortOrder::Descending {
+            ord = ord.reverse();
+        }
+        if ord != Ordering::Equal {
+            return ord;
+        }
+
+        if ALL_ASCII {
+            cmp_natural_bytes_ascii(snap.name_bytes(ia), snap.name_bytes(ib))
+                .then_with(|| snap.name_bytes(ia).cmp(snap.name_bytes(ib)))
+                .then_with(|| ia.cmp(&ib))
+        } else {
+            cmp_natural(snap.name_str(ia), snap.name_str(ib))
+                .then_with(|| snap.name_str(ia).cmp(snap.name_str(ib)))
+                .then_with(|| ia.cmp(&ib))
+        }
+    });
 }
 
 /// Builds a filtered and sorted list of row indices into `snap` without cloning entries.
@@ -123,41 +210,11 @@ pub fn build_view_indices(
         indices.push(u32::try_from(idx).expect("DirSnapshot index exceeded u32::MAX"));
     }
 
-    indices.sort_unstable_by(|&a_u32, &b_u32| {
-        let ia = a_u32 as usize;
-        let ib = b_u32 as usize;
-        let ea = snap.entry(ia);
-        let eb = snap.entry(ib);
-
-        if folders_first {
-            let dir_a = ea.flags.contains(EntryFlags::DIR);
-            let dir_b = eb.flags.contains(EntryFlags::DIR);
-            if dir_a != dir_b {
-                return dir_b.cmp(&dir_a);
-            }
-        }
-
-        let mut ord = match col {
-            SortColumn::Name => cmp_natural(snap.name_str(ia), snap.name_str(ib)),
-            SortColumn::DateModified | SortColumn::DateDeleted => ea.modified_ft.cmp(&eb.modified_ft),
-            SortColumn::ItemType => cmp_natural(snap.ext_str(ia), snap.ext_str(ib)),
-            SortColumn::Size => ea.size.cmp(&eb.size),
-            SortColumn::OriginalLocation => {
-                cmp_natural(snap.rel_path_str(ia), snap.rel_path_str(ib))
-            }
-        };
-
-        if order == SortOrder::Descending {
-            ord = ord.reverse();
-        }
-        if ord != Ordering::Equal {
-            return ord;
-        }
-
-        cmp_natural(snap.name_str(ia), snap.name_str(ib))
-            .then_with(|| snap.name_str(ia).cmp(snap.name_str(ib)))
-            .then_with(|| ia.cmp(&ib))
-    });
+    if snap.all_ascii() {
+        sort_view_indices::<true>(snap, &mut indices, col, order, folders_first);
+    } else {
+        sort_view_indices::<false>(snap, &mut indices, col, order, folders_first);
+    }
 
     indices
 }
@@ -359,5 +416,88 @@ mod tests {
         assert_eq!(find_typeahead_index(&snap, &indices, "re", 2), Some(1));
         assert_eq!(find_typeahead_index(&snap, &indices, "CA", 1), Some(0));
         assert_eq!(find_typeahead_index(&snap, &indices, "Ü", 0), Some(2));
+    }
+
+    #[test]
+    fn test_cmp_natural_matches_unicode_on_mixed_ascii_and_unicode() {
+        let pairs = [
+            ("file2_café.txt", "file10_café.txt"),
+            ("abc_Über", "abc_über"),
+            ("abc_Über", "abc_über_2"),
+            ("a001_é", "a1_é"),
+            ("2é", "10é"),
+            ("1é", "1"),
+            ("a", "é"),
+            ("é", "e"),
+            ("file2.txt", "file10.txt"),
+            ("Img001", "img2"),
+        ];
+        for (a, b) in pairs {
+            assert_eq!(
+                cmp_natural(a, b),
+                cmp_natural_unicode(a, b),
+                "mismatch for ({a:?}, {b:?})"
+            );
+            assert_eq!(
+                cmp_natural(b, a),
+                cmp_natural_unicode(b, a),
+                "mismatch for ({b:?}, {a:?})"
+            );
+        }
+        assert_eq!(cmp_natural("file2_café.txt", "file10_café.txt"), Ordering::Less);
+        assert_eq!(cmp_natural("abc_Über", "abc_über"), Ordering::Equal);
+        assert_eq!(
+            cmp_natural_bytes_ascii(b"file2.txt", b"file10.txt"),
+            Ordering::Less
+        );
+    }
+
+    #[test]
+    fn test_build_view_indices_columns_ascii_and_unicode() {
+        let mut ascii_snap = DirSnapshot::new();
+        ascii_snap.push_entry("b2.txt", "z\\b2.txt", 10, 1, 1, 0x20, -1, EntryFlags::ARCHIVE);
+        ascii_snap.push_entry("b10.log", "a\\b10.log", 10, 1, 1, 0x20, -1, EntryFlags::ARCHIVE);
+        ascii_snap.push_entry("a1.md", "m\\a1.md", 10, 1, 1, 0x20, -1, EntryFlags::ARCHIVE);
+        assert!(ascii_snap.all_ascii());
+
+        let by_ext = build_view_indices(
+            &ascii_snap,
+            true,
+            None,
+            SortColumn::ItemType,
+            SortOrder::Ascending,
+            false,
+        );
+        let ext_names: Vec<&str> = by_ext.iter().map(|&i| ascii_snap.name_str(i as usize)).collect();
+        assert_eq!(ext_names, vec!["b10.log", "a1.md", "b2.txt"]);
+
+        let by_rel = build_view_indices(
+            &ascii_snap,
+            true,
+            None,
+            SortColumn::OriginalLocation,
+            SortOrder::Ascending,
+            false,
+        );
+        let rel_names: Vec<&str> = by_rel.iter().map(|&i| ascii_snap.name_str(i as usize)).collect();
+        assert_eq!(rel_names, vec!["b10.log", "a1.md", "b2.txt"]);
+
+        let mut unicode_snap = DirSnapshot::new();
+        unicode_snap.push_entry("file10_café.txt", "b\\1", 10, 1, 1, 0x20, -1, EntryFlags::ARCHIVE);
+        unicode_snap.push_entry("file2_café.txt", "a\\2", 10, 1, 1, 0x20, -1, EntryFlags::ARCHIVE);
+        assert!(!unicode_snap.all_ascii());
+
+        let u_names: Vec<&str> = build_view_indices(
+            &unicode_snap,
+            true,
+            None,
+            SortColumn::Name,
+            SortOrder::Ascending,
+            false,
+        )
+        .into_iter()
+        .map(|i| unicode_snap.name_str(i as usize))
+        .collect();
+        assert_eq!(u_names, vec!["file2_café.txt", "file10_café.txt"]);
     }
 }

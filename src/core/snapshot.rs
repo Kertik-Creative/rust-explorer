@@ -144,11 +144,23 @@ pub struct FileEntry {
 }
 
 /// Contiguous packed-arena snapshot of directory entries and string slabs.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct DirSnapshot {
     entries: Vec<FileEntry>,
     utf8_slab: Vec<u8>,
     utf16_slab: Vec<u16>,
+    all_ascii: bool,
+}
+
+impl Default for DirSnapshot {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            utf8_slab: Vec::new(),
+            utf16_slab: Vec::new(),
+            all_ascii: true,
+        }
+    }
 }
 
 impl DirSnapshot {
@@ -161,6 +173,7 @@ impl DirSnapshot {
             entries: Vec::with_capacity(entry_cap),
             utf8_slab: Vec::with_capacity(entry_cap * 24),
             utf16_slab: Vec::with_capacity(entry_cap * 24),
+            all_ascii: true,
         }
     }
 
@@ -176,6 +189,8 @@ impl DirSnapshot {
         icon_index: i32,
         flags: EntryFlags,
     ) -> usize {
+        self.all_ascii &= name.is_ascii() && rel_path.is_ascii();
+
         let name_off =
             u32::try_from(self.utf8_slab.len()).expect("UTF-8 slab exceeded u32::MAX");
         let name_bytes = name.as_bytes();
@@ -236,11 +251,27 @@ impl DirSnapshot {
     }
 
     #[inline]
-    fn slice_utf8(&self, off: u32, len: u16) -> &str {
+    pub fn all_ascii(&self) -> bool {
+        self.all_ascii
+    }
+
+    #[inline]
+    fn slice_bytes(&self, off: u32, len: u16) -> &[u8] {
         let start = off as usize;
         let end = start + usize::from(len);
-        std::str::from_utf8(&self.utf8_slab[start..end])
+        &self.utf8_slab[start..end]
+    }
+
+    #[inline]
+    fn slice_utf8(&self, off: u32, len: u16) -> &str {
+        std::str::from_utf8(self.slice_bytes(off, len))
             .expect("DirSnapshot utf8_slab invariant violated")
+    }
+
+    #[inline]
+    pub fn name_bytes(&self, idx: usize) -> &[u8] {
+        let e = &self.entries[idx];
+        self.slice_bytes(e.name_off, e.name_len)
     }
 
     #[inline]
@@ -258,9 +289,21 @@ impl DirSnapshot {
     }
 
     #[inline]
+    pub fn ext_bytes(&self, idx: usize) -> &[u8] {
+        let e = &self.entries[idx];
+        self.slice_bytes(e.ext_off, e.ext_len)
+    }
+
+    #[inline]
     pub fn ext_str(&self, idx: usize) -> &str {
         let e = &self.entries[idx];
         self.slice_utf8(e.ext_off, e.ext_len)
+    }
+
+    #[inline]
+    pub fn rel_path_bytes(&self, idx: usize) -> &[u8] {
+        let e = &self.entries[idx];
+        self.slice_bytes(e.rel_path_off, e.rel_path_len)
     }
 
     #[inline]
@@ -487,5 +530,31 @@ mod tests {
         assert!(validate_filename("a\\b").is_err());
         assert!(validate_filename("valid_file-01.txt").is_ok());
         assert!(validate_filename(".gitignore").is_ok());
+    }
+
+    #[test]
+    fn test_snapshot_all_ascii_and_byte_slices() {
+        let mut default_snap = DirSnapshot::default();
+        assert!(default_snap.all_ascii());
+        assert!(DirSnapshot::new().all_ascii());
+
+        default_snap.push_entry("report_2.pdf", "sub\\report_2.pdf", 10, 1, 1, 0x20, -1, EntryFlags::ARCHIVE);
+        assert!(default_snap.all_ascii());
+        assert_eq!(default_snap.name_bytes(0), b"report_2.pdf");
+        assert_eq!(default_snap.ext_bytes(0), b"pdf");
+        assert_eq!(default_snap.rel_path_bytes(0), b"sub\\report_2.pdf");
+
+        let mut non_ascii_name = DirSnapshot::with_capacity(4);
+        assert!(non_ascii_name.all_ascii());
+        non_ascii_name.push_entry("café.txt", "sub\\cafe.txt", 10, 1, 1, 0x20, -1, EntryFlags::ARCHIVE);
+        assert!(!non_ascii_name.all_ascii());
+        assert_eq!(non_ascii_name.name_bytes(0), "café.txt".as_bytes());
+        assert_eq!(non_ascii_name.ext_bytes(0), b"txt");
+        assert_eq!(non_ascii_name.rel_path_bytes(0), b"sub\\cafe.txt");
+
+        let mut non_ascii_rel = DirSnapshot::with_capacity(4);
+        non_ascii_rel.push_entry("cafe.txt", "café\\cafe.txt", 10, 1, 1, 0x20, -1, EntryFlags::ARCHIVE);
+        assert!(!non_ascii_rel.all_ascii());
+        assert_eq!(non_ascii_rel.rel_path_bytes(0), "café\\cafe.txt".as_bytes());
     }
 }
