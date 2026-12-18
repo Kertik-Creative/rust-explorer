@@ -310,7 +310,7 @@ mod tests {
         assert!(!created.exists(), "TestDir should no longer exist after rename");
         assert!(renamed.is_dir(), "RenamedDir should exist after op_rename_item");
 
-        op_delete_items(hwnd, &[renamed.clone()], true, true)
+        op_delete_items(hwnd, std::slice::from_ref(&renamed), true, true)
             .expect("op_delete_items permanent should succeed");
         assert!(!renamed.exists(), "RenamedDir should be permanently deleted");
     }

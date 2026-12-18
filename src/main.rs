@@ -1,0 +1,4342 @@
+#![windows_subsystem = "windows"]
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, RPC_E_CHANGED_MODE, WPARAM};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::System::Ole::{OleFlushClipboard, OleInitialize, OleUninitialize};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, SetFocus, VK_APPS, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE,
+    VK_F10, VK_F2, VK_F5, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT,
+    VK_SHIFT, VK_TAB, VK_UP,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetWindowRect,
+    LoadCursorW as LoadWinCursorW, PostMessageW, PostQuitMessage, SetCursor, SetForegroundWindow,
+    SetWindowPos, TranslateMessage, HTCLIENT, IDC_SIZEWE, MSG, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_NOZORDER, WM_ACTIVATE, WM_APP, WM_COMMAND, WM_CTLCOLOREDIT, WM_SETCURSOR,
+};
+
+use rust_explorer::core::config::{AppConfig, FolderViewPrefs};
+use rust_explorer::core::scanner::{
+    enumerate_drives, list_subdirs, scan_directory, DriveInfo, ScanError,
+};
+use rust_explorer::core::search::{parse_search_query, start_recursive_search};
+use rust_explorer::core::snapshot::{
+    DirSnapshot, EntryFlags, Location, SortColumn, SortOrder, ViewMode,
+};
+use rust_explorer::core::sort::{build_view_indices, find_typeahead_index};
+use rust_explorer::core::watcher::DirWatcher;
+use rust_explorer::shell::clipboard::{
+    copy_paths_to_clipboard, read_paths_from_clipboard, ClipboardEffect,
+};
+use rust_explorer::shell::context_menu::ContextMenuHost;
+use rust_explorer::shell::dnd::{register_drop_target, revoke_drop_target, start_drag_drop};
+use rust_explorer::shell::icons::IconAndThumbCache;
+use rust_explorer::shell::known_folders::{discover_known_folders, KnownFolders};
+use rust_explorer::shell::ops::{
+    op_copy_items, op_delete_items, op_move_items, op_new_file, op_new_folder, op_rename_item,
+    shell_open_network, shell_open_path,
+};
+use rust_explorer::shell::recycle_bin::{
+    empty_recycle_bin, enumerate_recycle_bin, restore_recycle_items, RecycleItem,
+};
+use rust_explorer::ui::controls::command_bar::{CommandBarState, CommandId};
+use rust_explorer::ui::controls::details_pane::DetailsPaneState;
+use rust_explorer::ui::controls::home_view::{HomeViewHit, HomeViewState};
+use rust_explorer::ui::controls::inline_edit::{
+    InlineEditEvent, InlineEditMode, InlineEditOverlay, WM_INLINE_EDIT_EVENT,
+};
+use rust_explorer::ui::controls::nav_bar::{NavBarState, NavHit};
+use rust_explorer::ui::controls::nav_pane::{NavNodeTarget, NavPaneAction, NavPaneHit, NavPaneState};
+use rust_explorer::ui::controls::popup_menu::{FluentPopupMenu, PopupMenuAction};
+use rust_explorer::ui::controls::status_bar::{StatusBarHit, StatusBarState};
+use rust_explorer::ui::controls::tab_bar::{
+    location_title, TabBarState, TabDragAction, TabHit, TabState,
+};
+use rust_explorer::ui::controls::viewport::{
+    resolve_fallback_location, ViewportHit, ViewportState,
+};
+use rust_explorer::ui::ipc::{start_ipc_server_on, try_send_ipc_open, IpcServerHandle, DEFAULT_IPC_PIPE_NAME};
+use rust_explorer::ui::layout::{LayoutMetrics, Rect};
+use rust_explorer::ui::renderer::SharedGraphics;
+use rust_explorer::ui::theme::ThemeTokens;
+use rust_explorer::ui::window::{
+    ExplorerWindowHost, MouseButton, PaintContext, WindowConfig, WindowEventHandler,
+};
+
+const WM_APP_DRAIN_CMDS: u32 = WM_APP + 0x10;
+const WM_APP_THUMB_READY: u32 = WM_APP + 0x16;
+const WM_APP_DIR_CHANGED: u32 = WM_APP + 0x17;
+const WM_DEVICECHANGE_MSG: u32 = 0x0219;
+const DBT_DEVICEARRIVAL: usize = 0x8000;
+const DBT_DEVICEREMOVECOMPLETE: usize = 0x8004;
+
+const NAV_MIN_WIDTH_DIP: f32 = 140.0;
+const NAV_MAX_WIDTH_DIP: f32 = 480.0;
+const DETAILS_MIN_WIDTH_DIP: f32 = 180.0;
+const DETAILS_MAX_WIDTH_DIP: f32 = 520.0;
+const DRAG_START_THRESHOLD_DIP: f32 = 5.0;
+const DROPEFFECT_MOVE_BIT: u32 = 2;
+
+struct OleGuard(bool);
+
+impl OleGuard {
+    fn init() -> Result<Self, String> {
+        match unsafe { OleInitialize(None) } {
+            Ok(()) => Ok(Self(true)),
+            Err(e) if e.code() == RPC_E_CHANGED_MODE => Ok(Self(false)),
+            Err(e) => Err(format!("OleInitialize failed: {e:?}")),
+        }
+    }
+}
+
+impl Drop for OleGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                let _ = OleFlushClipboard();
+                OleUninitialize();
+            }
+        }
+    }
+}
+
+fn hwnd_key(hwnd: HWND) -> usize {
+    hwnd.0 as usize
+}
+
+fn is_key_down(vk: u16) -> bool {
+    unsafe { GetKeyState(vk as i32) < 0 }
+}
+
+fn get_cursor_screen_pt() -> POINT {
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
+    pt
+}
+
+fn client_dip_to_screen_pt(hwnd: HWND, x_dip: f32, y_dip: f32, dpi: u32) -> POINT {
+    let scale = dpi.max(96) as f32 / 96.0;
+    let mut pt = POINT {
+        x: (x_dip * scale).round() as i32,
+        y: (y_dip * scale).round() as i32,
+    };
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut pt);
+    }
+    pt
+}
+
+/// Parses an address-bar input string into a [`Location`].
+pub fn parse_address_input(raw: &str) -> Option<Location> {
+    let mut trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        trimmed = trimmed[1..trimmed.len() - 1].trim();
+    }
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "home" => return Some(Location::Home),
+        "this pc" | "thispc" | "computer" => return Some(Location::ThisPc),
+        "recycle bin" | "recyclebin" | "shell:recyclebinfolder" => {
+            return Some(Location::RecycleBin);
+        }
+        _ => {}
+    }
+
+    let expanded = expand_env_vars(trimmed);
+    let mut p = PathBuf::from(&expanded);
+    if expanded.len() == 2 && expanded.as_bytes()[1] == b':' {
+        p = PathBuf::from(format!("{expanded}\\"));
+    }
+    Some(Location::Path(p))
+}
+
+fn expand_env_vars(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('%') {
+            let var_name = &after[..end];
+            if !var_name.is_empty() {
+                if let Some(val) = std::env::var_os(var_name) {
+                    out.push_str(&val.to_string_lossy());
+                    rest = &after[end + 1..];
+                    continue;
+                }
+            }
+            out.push('%');
+            out.push_str(var_name);
+            out.push('%');
+            rest = &after[end + 1..];
+        } else {
+            out.push_str(&rest[start..]);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Parses an optional startup CLI argument into a filesystem path to open.
+pub fn parse_startup_path_arg(arg: Option<&OsStr>) -> Option<PathBuf> {
+    let raw = arg?;
+    if raw.is_empty() {
+        return None;
+    }
+    let s = raw.to_string_lossy();
+    let trimmed = s.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(trimmed);
+    if p.is_file() {
+        p.parent().map(Path::to_path_buf).or(Some(p))
+    } else {
+        Some(p)
+    }
+}
+
+/// Restores selection view indices across a snapshot refresh by matching entry filenames.
+pub fn restore_selection_by_names(
+    snap: &DirSnapshot,
+    view_indices: &[u32],
+    names: &HashSet<String>,
+) -> HashSet<usize> {
+    if names.is_empty() {
+        return HashSet::new();
+    }
+    let mut restored = HashSet::new();
+    for (view_idx, &entry_idx) in view_indices.iter().enumerate() {
+        let name = snap.name_str(entry_idx as usize);
+        if names.contains(name) {
+            restored.insert(view_idx);
+        }
+    }
+    restored
+}
+
+/// Generates a non-colliding filename inside `dir` (e.g. `"New folder"`, `"New folder (2)"`).
+pub fn generate_unique_name(dir: &Path, base: &str, ext: Option<&str>) -> String {
+    let make_name = |suffix: Option<usize>| -> String {
+        match (suffix, ext) {
+            (None, None) => base.to_string(),
+            (Some(n), None) => format!("{base} ({n})"),
+            (None, Some(e)) => format!("{base}.{e}"),
+            (Some(n), Some(e)) => format!("{base} ({n}).{e}"),
+        }
+    };
+    let candidate = make_name(None);
+    if !dir.join(&candidate).exists() {
+        return candidate;
+    }
+    for n in 2..10_000 {
+        let c = make_name(Some(n));
+        if !dir.join(&c).exists() {
+            return c;
+        }
+    }
+    make_name(Some(10_000))
+}
+
+fn location_key(loc: &Location) -> String {
+    match loc {
+        Location::Home => "virtual:home".to_string(),
+        Location::ThisPc => "virtual:this_pc".to_string(),
+        Location::RecycleBin => "virtual:recycle_bin".to_string(),
+        Location::Path(p) => p.to_string_lossy().to_ascii_lowercase(),
+    }
+}
+
+fn location_edit_text(loc: &Location) -> String {
+    match loc {
+        Location::Home => "Home".to_string(),
+        Location::ThisPc => "This PC".to_string(),
+        Location::RecycleBin => "Recycle Bin".to_string(),
+        Location::Path(p) => p.to_string_lossy().into_owned(),
+    }
+}
+
+struct TabExtra {
+    tab_id: u64,
+    recycle_items: Vec<RecycleItem>,
+    watch_token: u64,
+    loading: bool,
+    status_error: Option<String>,
+    pending_select_names: Option<HashSet<String>>,
+    pending_scroll: Option<f32>,
+}
+
+impl TabExtra {
+    fn new(tab_id: u64) -> Self {
+        Self {
+            tab_id,
+            recycle_items: Vec::new(),
+            watch_token: 0,
+            loading: false,
+            status_error: None,
+            pending_select_names: None,
+            pending_scroll: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingItemDrag {
+    view_idx: usize,
+    start_x_dip: f32,
+    start_y_dip: f32,
+    collapse_on_up: bool,
+    started: bool,
+}
+
+struct ScanCompletion {
+    tab_id: u64,
+    generation: u64,
+    path: PathBuf,
+    result: Result<DirSnapshot, ScanError>,
+}
+
+struct SubdirsCompletion {
+    hwnd_raw: usize,
+    node_id: usize,
+    path: PathBuf,
+    result: Result<Vec<(String, PathBuf, bool)>, ScanError>,
+}
+
+struct BreadcrumbSubdirsCompletion {
+    hwnd_raw: usize,
+    anchor_x_px: i32,
+    anchor_y_px: i32,
+    current_child: Option<PathBuf>,
+    result: Result<Vec<(String, PathBuf, bool)>, ScanError>,
+}
+
+struct RecycleCompletion {
+    tab_id: u64,
+    generation: u64,
+    items: Vec<RecycleItem>,
+}
+
+struct SearchBatchCompletion {
+    tab_id: u64,
+    generation: u64,
+    snapshot: DirSnapshot,
+    done: bool,
+}
+
+struct DropFilesEvent {
+    hwnd_raw: usize,
+    paths: Vec<PathBuf>,
+    effect: u32,
+}
+
+#[derive(Default)]
+struct AsyncMailbox {
+    scans: VecDeque<ScanCompletion>,
+    subdirs: VecDeque<SubdirsCompletion>,
+    breadcrumb_subdirs: VecDeque<BreadcrumbSubdirsCompletion>,
+    recycles: VecDeque<RecycleCompletion>,
+    search_batches: VecDeque<SearchBatchCompletion>,
+    drives: VecDeque<Vec<DriveInfo>>,
+    ipc_opens: VecDeque<Option<PathBuf>>,
+    drops: VecDeque<DropFilesEvent>,
+}
+
+enum PopupKind {
+    CommandNew,
+    CommandSort,
+    CommandView,
+    CommandMore,
+    History,
+    Sibling,
+}
+
+enum ControllerCmd {
+    OpenPopup {
+        hwnd: HWND,
+        kind: PopupKind,
+        anchor_x_px: i32,
+        anchor_y_px: i32,
+        items: Vec<rust_explorer::ui::controls::popup_menu::PopupMenuItem>,
+        open_cmd_btn: Option<CommandId>,
+    },
+    PopupAction {
+        hwnd: HWND,
+        action: PopupMenuAction,
+    },
+    OpenShellContextMenu {
+        hwnd: HWND,
+        paths: Vec<PathBuf>,
+        screen_pt: POINT,
+    },
+    OpenRecycleContextMenu {
+        hwnd: HWND,
+        screen_pt: POINT,
+        has_selection: bool,
+        item_count: usize,
+    },
+    StartDragDrop {
+        hwnd: HWND,
+        paths: Vec<PathBuf>,
+    },
+    TearOffTab {
+        source_hwnd: HWND,
+        tab_idx: usize,
+        screen_pt: POINT,
+    },
+    FinishTabDrag {
+        source_hwnd: HWND,
+        tab_idx: usize,
+        screen_pt: POINT,
+    },
+    CloseWindow(HWND),
+    SyncPaneWidths {
+        hwnd: HWND,
+        nav_width_dip: f32,
+        details_width_dip: f32,
+        show_details_pane: bool,
+    },
+    SetWindowTitle {
+        hwnd: HWND,
+        title: String,
+    },
+    ExecuteFileOp(FileOpCmd),
+    RefreshDrives,
+    SaveConfig,
+}
+
+enum FileOpCmd {
+    CopyToClipboard {
+        hwnd: HWND,
+        paths: Vec<PathBuf>,
+        effect: ClipboardEffect,
+    },
+    Paste {
+        hwnd: HWND,
+        dest_dir: PathBuf,
+    },
+    Delete {
+        hwnd: HWND,
+        paths: Vec<PathBuf>,
+        permanent: bool,
+    },
+    Rename {
+        hwnd: HWND,
+        tab_id: u64,
+        item_path: PathBuf,
+        new_name: String,
+    },
+    NewFolder {
+        hwnd: HWND,
+        tab_id: u64,
+        parent: PathBuf,
+    },
+    NewFile {
+        tab_id: u64,
+        parent: PathBuf,
+    },
+    RestoreRecycle {
+        hwnd: HWND,
+        tab_id: u64,
+        items: Vec<RecycleItem>,
+    },
+    EmptyRecycle {
+        hwnd: HWND,
+        tab_id: u64,
+    },
+    OpenPath {
+        hwnd: HWND,
+        path: PathBuf,
+        verb: Option<String>,
+    },
+    OpenNetwork(HWND),
+    RequestBreadcrumbSubdirs {
+        hwnd: HWND,
+        parent_path: PathBuf,
+        current_child: Option<PathBuf>,
+        anchor_x_px: i32,
+        anchor_y_px: i32,
+    },
+}
+
+struct SharedAppContext {
+    graphics: Rc<SharedGraphics>,
+    icon_cache: Arc<IconAndThumbCache>,
+    config: AppConfig,
+    known_folders: KnownFolders,
+    drives: Vec<DriveInfo>,
+    next_tab_id: u64,
+    next_watch_token: u64,
+    pending_cmds: Rc<RefCell<VecDeque<ControllerCmd>>>,
+    mailbox: Arc<Mutex<AsyncMailbox>>,
+    active_hwnd: Arc<AtomicUsize>,
+}
+
+impl SharedAppContext {
+    fn alloc_tab_id(&mut self) -> u64 {
+        let id = self.next_tab_id;
+        self.next_tab_id = self.next_tab_id.wrapping_add(1);
+        id
+    }
+
+    fn alloc_watch_token(&mut self) -> u64 {
+        let tok = self.next_watch_token;
+        self.next_watch_token = self.next_watch_token.wrapping_add(1);
+        tok
+    }
+
+    fn push_cmd(&self, cmd: ControllerCmd, wake_hwnd: Option<HWND>) {
+        self.pending_cmds.borrow_mut().push_back(cmd);
+        if let Some(hwnd) = wake_hwnd {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_APP_DRAIN_CMDS, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    fn save_config(&self) {
+        let path = AppConfig::default_config_path();
+        let _ = self.config.save_to_path(&path);
+    }
+}
+
+struct WindowModel {
+    hwnd: HWND,
+    shared: Rc<RefCell<SharedAppContext>>,
+    tab_bar: TabBarState,
+    tab_extras: Vec<TabExtra>,
+    nav_bar: NavBarState,
+    command_bar: CommandBarState,
+    nav_pane: NavPaneState,
+    home_view: HomeViewState,
+    viewport: ViewportState,
+    details_pane: DetailsPaneState,
+    status_bar: StatusBarState,
+    inline_edit: InlineEditOverlay,
+    active_popup: Option<FluentPopupMenu>,
+    layout: LayoutMetrics,
+    dpi: u32,
+    theme: ThemeTokens,
+    window_focused: bool,
+    nav_width_dip: f32,
+    details_width_dip: f32,
+    show_details_pane: bool,
+    dragging_nav_splitter: bool,
+    dragging_details_splitter: bool,
+    dragging_tab: bool,
+    hover_cursor_resize: bool,
+    pending_item_drag: Option<PendingItemDrag>,
+    pending_rename_after_scan: Option<(u64, String)>,
+    typeahead_buf: String,
+    typeahead_last_at: Instant,
+    last_prefetch_key: Option<(u64, usize, usize, ViewMode, u32)>,
+    last_title: String,
+}
+
+impl WindowModel {
+    fn new(
+        hwnd: HWND,
+        shared: Rc<RefCell<SharedAppContext>>,
+        initial_tab: TabState,
+        initial_extra: TabExtra,
+        layout: LayoutMetrics,
+        dpi: u32,
+        theme: ThemeTokens,
+    ) -> Self {
+        let (nav_w, details_w, show_details, show_ext, kf, drives, pinned) = {
+            let s = shared.borrow();
+            (
+                s.config.nav_pane_width_dip,
+                s.config.details_pane_width_dip,
+                s.config.show_details_pane,
+                s.config.show_extensions,
+                s.known_folders.clone(),
+                s.drives.clone(),
+                s.config.pinned_folders.clone(),
+            )
+        };
+
+        let mut tab_bar = TabBarState::new(initial_tab.location.clone());
+        tab_bar.tabs[0] = initial_tab;
+        let mut viewport = ViewportState::new();
+        viewport.show_extensions = show_ext;
+
+        let mut model = Self {
+            hwnd,
+            shared,
+            tab_bar,
+            tab_extras: vec![initial_extra],
+            nav_bar: NavBarState::new(),
+            command_bar: CommandBarState::new(),
+            nav_pane: NavPaneState::new(&kf, &pinned, &drives),
+            home_view: HomeViewState::new(),
+            viewport,
+            details_pane: DetailsPaneState::new(),
+            status_bar: StatusBarState::new(),
+            inline_edit: InlineEditOverlay::new(),
+            active_popup: None,
+            layout,
+            dpi,
+            theme,
+            window_focused: true,
+            nav_width_dip: nav_w,
+            details_width_dip: details_w,
+            show_details_pane: show_details,
+            dragging_nav_splitter: false,
+            dragging_details_splitter: false,
+            dragging_tab: false,
+            hover_cursor_resize: false,
+            pending_item_drag: None,
+            pending_rename_after_scan: None,
+            typeahead_buf: String::new(),
+            typeahead_last_at: Instant::now(),
+            last_prefetch_key: None,
+            last_title: String::new(),
+        };
+        model.recompute_all_layouts();
+        model.sync_ui_from_active_tab();
+        model
+    }
+
+    fn active_tab(&self) -> &TabState {
+        self.tab_bar.active_tab()
+    }
+
+    fn active_tab_mut(&mut self) -> &mut TabState {
+        self.tab_bar.active_tab_mut()
+    }
+
+    fn active_extra(&self) -> &TabExtra {
+        &self.tab_extras[self.tab_bar.active_idx]
+    }
+
+    fn find_tab_idx_by_id(&self, tab_id: u64) -> Option<usize> {
+        self.tab_extras.iter().position(|e| e.tab_id == tab_id)
+    }
+
+    fn is_home_or_this_pc(loc: &Location) -> bool {
+        matches!(loc, Location::Home | Location::ThisPc)
+    }
+
+    fn recompute_all_layouts(&mut self) {
+        let loc = self.active_tab().location.clone();
+        let vm = self.active_tab().view_mode;
+        self.tab_bar.compute_layout(self.layout.tab_strip);
+        self.nav_bar.compute_layout(&self.layout, &loc);
+        self.command_bar.compute_layout(self.layout.command_bar);
+        self.nav_pane.set_rect(self.layout.nav_pane);
+        self.home_view.compute_layout(self.layout.viewport);
+        self.viewport.set_layout(self.layout.viewport, vm);
+        self.details_pane.set_rect(self.layout.details_pane);
+        self.status_bar.compute_layout(self.layout.status_bar);
+
+        if let Some(mode) = self.inline_edit.mode() {
+            let rect = match mode {
+                InlineEditMode::AddressBar => self.address_edit_rect(),
+                InlineEditMode::SearchBox => self.search_edit_rect(),
+                InlineEditMode::Rename { target_idx, .. } => self.rename_edit_rect(target_idx),
+            };
+            self.inline_edit.reposition(rect, self.dpi);
+        }
+    }
+
+    fn address_edit_rect(&self) -> Rect {
+        Rect::new(
+            self.layout.address_bar.x + 30.0,
+            self.layout.address_bar.y + 4.0,
+            (self.layout.address_bar.width - 38.0).max(40.0),
+            (self.layout.address_bar.height - 8.0).max(20.0),
+        )
+    }
+
+    fn search_edit_rect(&self) -> Rect {
+        Rect::new(
+            self.layout.search_box.x + 30.0,
+            self.layout.search_box.y + 4.0,
+            (self.layout.search_box.width - 60.0).max(40.0),
+            (self.layout.search_box.height - 8.0).max(20.0),
+        )
+    }
+
+    fn rename_edit_rect(&self, view_idx: usize) -> Rect {
+        let item_rect = self.viewport.item_rect(view_idx);
+        match self.viewport.view_mode {
+            ViewMode::Details => Rect::new(
+                item_rect.x + 34.0,
+                item_rect.y + 3.0,
+                (self.viewport.col_widths[0] - 40.0).max(80.0),
+                (item_rect.height - 6.0).max(20.0),
+            ),
+            ViewMode::SmallIcons | ViewMode::List => Rect::new(
+                item_rect.x + 28.0,
+                item_rect.y + 3.0,
+                (item_rect.width - 32.0).max(80.0),
+                (item_rect.height - 6.0).max(20.0),
+            ),
+            ViewMode::Tiles => Rect::new(
+                item_rect.x + 56.0,
+                item_rect.y + 6.0,
+                (item_rect.width - 62.0).max(80.0),
+                22.0,
+            ),
+            ViewMode::ExtraLargeIcons | ViewMode::LargeIcons | ViewMode::MediumIcons => Rect::new(
+                item_rect.x + 4.0,
+                (item_rect.bottom() - 40.0).max(item_rect.y + 4.0),
+                (item_rect.width - 8.0).max(80.0),
+                24.0,
+            ),
+        }
+    }
+
+    fn update_home_data(&mut self) {
+        let is_this_pc = matches!(self.active_tab().location, Location::ThisPc);
+        let (kf, pinned, drives) = {
+            let s = self.shared.borrow();
+            (
+                s.known_folders.clone(),
+                s.config.pinned_folders.clone(),
+                s.drives.clone(),
+            )
+        };
+        self.home_view
+            .update_data(is_this_pc, &kf, &pinned, &drives);
+        self.home_view.compute_layout(self.layout.viewport);
+    }
+
+    fn sync_ui_from_active_tab(&mut self) {
+        let can_paste = read_paths_from_clipboard().is_some();
+        let show_ext = self.shared.borrow().config.show_extensions;
+        let show_details = self.show_details_pane;
+
+        let (loc, view_mode, sort_col, sort_order, scroll_offset, item_count, sel_count, sel_bytes, loading, title) = {
+            let idx = self.tab_bar.active_idx;
+            let tab = &self.tab_bar.tabs[idx];
+            let extra = &self.tab_extras[idx];
+            let mut bytes = 0u64;
+            let count = if Self::is_home_or_this_pc(&tab.location) {
+                self.home_view.total_items()
+            } else {
+                for &vi in &tab.selection {
+                    if let Some(&ei) = tab.view_indices.get(vi) {
+                        let e = tab.snapshot.entry(ei as usize);
+                        if !e.flags.contains(EntryFlags::DIR) {
+                            bytes = bytes.saturating_add(e.size);
+                        }
+                    }
+                }
+                tab.view_indices.len()
+            };
+            let sel_n = if Self::is_home_or_this_pc(&tab.location) {
+                usize::from(self.home_view.selected.is_some())
+            } else {
+                tab.selection.len()
+            };
+            (
+                tab.location.clone(),
+                tab.view_mode,
+                tab.sort_col,
+                tab.sort_order,
+                tab.scroll_offset,
+                count,
+                sel_n,
+                bytes,
+                extra.loading,
+                format!("{} - File Explorer", tab.title()),
+            )
+        };
+
+        if Self::is_home_or_this_pc(&loc) {
+            self.update_home_data();
+        }
+        let item_count = if Self::is_home_or_this_pc(&loc) {
+            self.home_view.total_items()
+        } else {
+            item_count
+        };
+
+        self.viewport.view_mode = view_mode;
+        self.viewport.sort_col = sort_col;
+        self.viewport.sort_order = sort_order;
+        self.viewport.is_recycle_bin = matches!(loc, Location::RecycleBin);
+        self.viewport.scroll_offset = scroll_offset;
+        self.viewport.show_extensions = show_ext;
+        self.viewport.set_layout(self.layout.viewport, view_mode);
+        self.viewport.clamp_scroll(item_count);
+
+        self.nav_bar.sync_from_tab(&self.tab_bar.tabs[self.tab_bar.active_idx]);
+        self.nav_bar.progress = if loading { Some(0.45) } else { None };
+        self.nav_bar.compute_layout(&self.layout, &loc);
+
+        self.command_bar
+            .update(&loc, sel_count, can_paste, item_count, show_details);
+        self.command_bar.compute_layout(self.layout.command_bar);
+
+        self.status_bar
+            .update(item_count, sel_count, sel_bytes, view_mode);
+        self.status_bar.compute_layout(self.layout.status_bar);
+
+        if !self.hwnd.is_invalid() && self.last_title != title {
+            self.last_title = title.clone();
+            self.shared.borrow().push_cmd(
+                ControllerCmd::SetWindowTitle {
+                    hwnd: self.hwnd,
+                    title,
+                },
+                Some(self.hwnd),
+            );
+        }
+        self.trigger_visible_thumbnails_if_needed();
+    }
+
+    fn trigger_visible_thumbnails_if_needed(&mut self) {
+        let idx = self.tab_bar.active_idx;
+        let Location::Path(ref dir) = self.tab_bar.tabs[idx].location else {
+            return;
+        };
+        let dir_clone = dir.clone();
+        let vis = self.viewport.visible_range(self.tab_bar.tabs[idx].view_indices.len());
+        let key = (
+            self.tab_extras[idx].tab_id,
+            vis.start,
+            vis.end,
+            self.viewport.view_mode,
+            self.dpi,
+        );
+        if self.last_prefetch_key == Some(key) {
+            return;
+        }
+        self.last_prefetch_key = Some(key);
+        let generation = self.tab_bar.tabs[idx].generation;
+        let cache = Arc::clone(&self.shared.borrow().icon_cache);
+        let tab = &self.tab_bar.tabs[idx];
+        self.viewport.request_visible_thumbnails(
+            Some(&dir_clone),
+            &tab.snapshot,
+            &tab.view_indices,
+            &cache,
+            generation,
+            self.hwnd,
+            WM_APP_THUMB_READY,
+            self.dpi,
+        );
+    }
+
+    fn apply_folder_prefs_for_location(&mut self, tab_idx: usize) {
+        let loc_k = location_key(&self.tab_bar.tabs[tab_idx].location);
+        let prefs = self.shared.borrow().config.view_for(&loc_k);
+        self.tab_bar.tabs[tab_idx].view_mode = prefs.view_mode;
+        self.tab_bar.tabs[tab_idx].sort_col = prefs.sort_col;
+        self.tab_bar.tabs[tab_idx].sort_order = prefs.sort_order;
+    }
+
+    fn save_active_folder_prefs(&mut self) {
+        let tab = self.active_tab();
+        let loc_k = location_key(&tab.location);
+        let prefs = FolderViewPrefs {
+            view_mode: tab.view_mode,
+            sort_col: tab.sort_col,
+            sort_order: tab.sort_order,
+        };
+        {
+            let mut s = self.shared.borrow_mut();
+            s.config.set_view_for(loc_k, prefs);
+        }
+        self.shared
+            .borrow()
+            .push_cmd(ControllerCmd::SaveConfig, Some(self.hwnd));
+    }
+
+    fn rebuild_tab_view_indices(&mut self, tab_idx: usize) {
+        let show_hidden = self.shared.borrow().config.show_hidden;
+        let tab = &mut self.tab_bar.tabs[tab_idx];
+        let parsed = if tab.search_query.trim().is_empty() {
+            None
+        } else {
+            Some(parse_search_query(&tab.search_query))
+        };
+        let folders_first = !matches!(tab.location, Location::RecycleBin);
+        tab.view_indices = build_view_indices(
+            &tab.snapshot,
+            show_hidden,
+            parsed.as_ref(),
+            tab.sort_col,
+            tab.sort_order,
+            folders_first,
+        );
+    }
+
+    fn start_load_for_tab(&mut self, tab_idx: usize, preserve_selection: bool) {
+        self.close_inline_edit();
+        self.last_prefetch_key = None;
+
+        if preserve_selection {
+            let tab = &self.tab_bar.tabs[tab_idx];
+            let names: HashSet<String> = tab
+                .selection
+                .iter()
+                .filter_map(|&vi| tab.view_indices.get(vi))
+                .map(|&ei| tab.snapshot.name_str(ei as usize).to_string())
+                .collect();
+            let scroll = if tab_idx == self.tab_bar.active_idx {
+                self.viewport.scroll_offset
+            } else {
+                tab.scroll_offset
+            };
+            self.tab_extras[tab_idx].pending_select_names = Some(names);
+            self.tab_extras[tab_idx].pending_scroll = Some(scroll);
+        } else {
+            self.tab_extras[tab_idx].pending_select_names = None;
+            self.tab_extras[tab_idx].pending_scroll = None;
+        }
+
+        let tab_id = self.tab_extras[tab_idx].tab_id;
+        let loc = self.tab_bar.tabs[tab_idx].location.clone();
+        self.tab_bar.tabs[tab_idx].cancel_background_work();
+        let gen = self.tab_bar.tabs[tab_idx].next_generation();
+        self.tab_extras[tab_idx].status_error = None;
+
+        match loc {
+            Location::Home | Location::ThisPc => {
+                self.tab_bar.tabs[tab_idx].snapshot = DirSnapshot::new();
+                self.tab_bar.tabs[tab_idx].view_indices.clear();
+                self.tab_bar.tabs[tab_idx].selection.clear();
+                self.tab_extras[tab_idx].recycle_items.clear();
+                self.tab_extras[tab_idx].loading = false;
+                if tab_idx == self.tab_bar.active_idx {
+                    self.home_view.selected = None;
+                    self.home_view.scroll_offset = 0.0;
+                    self.sync_ui_from_active_tab();
+                }
+            }
+            Location::RecycleBin => {
+                self.tab_extras[tab_idx].loading = true;
+                if tab_idx == self.tab_bar.active_idx {
+                    self.sync_ui_from_active_tab();
+                }
+                let mailbox = Arc::clone(&self.shared.borrow().mailbox);
+                let hwnd_raw = hwnd_key(self.hwnd);
+                let _ = std::thread::Builder::new()
+                    .name("recycle-enum".to_string())
+                    .spawn(move || {
+                        let items = enumerate_recycle_bin();
+                        if let Ok(mut mb) = mailbox.lock() {
+                            mb.recycles.push_back(RecycleCompletion {
+                                tab_id,
+                                generation: gen,
+                                items,
+                            });
+                        }
+                        let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+                        unsafe {
+                            let _ = PostMessageW(Some(hwnd), WM_APP_DRAIN_CMDS, WPARAM(0), LPARAM(0));
+                        }
+                    });
+            }
+            Location::Path(path) => {
+                self.tab_extras[tab_idx].loading = true;
+                self.tab_extras[tab_idx].recycle_items.clear();
+                self.start_watcher_for_tab(tab_idx, &path);
+                if tab_idx == self.tab_bar.active_idx {
+                    self.sync_ui_from_active_tab();
+                }
+                let mailbox = Arc::clone(&self.shared.borrow().mailbox);
+                let hwnd_raw = hwnd_key(self.hwnd);
+                let _ = std::thread::Builder::new()
+                    .name("dir-scan".to_string())
+                    .spawn(move || {
+                        let result = scan_directory(&path, None);
+                        if let Ok(mut mb) = mailbox.lock() {
+                            mb.scans.push_back(ScanCompletion {
+                                tab_id,
+                                generation: gen,
+                                path,
+                                result,
+                            });
+                        }
+                        let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+                        unsafe {
+                            let _ = PostMessageW(Some(hwnd), WM_APP_DRAIN_CMDS, WPARAM(0), LPARAM(0));
+                        }
+                    });
+            }
+        }
+    }
+
+    fn start_watcher_for_tab(&mut self, tab_idx: usize, path: &Path) {
+        let token = self.shared.borrow_mut().alloc_watch_token();
+        self.tab_extras[tab_idx].watch_token = token;
+        let hwnd_raw = hwnd_key(self.hwnd);
+        let watcher = DirWatcher::start(
+            path.to_path_buf(),
+            120,
+            Box::new(move || {
+                let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(hwnd),
+                        WM_APP_DIR_CHANGED,
+                        WPARAM(token as usize),
+                        LPARAM(0),
+                    );
+                }
+            }),
+        )
+        .ok();
+        self.tab_bar.tabs[tab_idx].watcher = watcher;
+    }
+
+    fn navigate_active_to(&mut self, target: Location) {
+        if target == self.active_tab().location && !self.active_tab().search_active {
+            return;
+        }
+        self.save_active_scroll();
+        self.active_tab_mut().navigate_to(target);
+        self.apply_folder_prefs_for_location(self.tab_bar.active_idx);
+        self.tab_bar.compute_layout(self.layout.tab_strip);
+        self.start_load_for_tab(self.tab_bar.active_idx, false);
+        self.invalidate();
+    }
+
+    fn save_active_scroll(&mut self) {
+        let s = self.viewport.scroll_offset;
+        self.active_tab_mut().scroll_offset = s;
+    }
+
+    fn go_back(&mut self) {
+        self.save_active_scroll();
+        if self.active_tab_mut().go_back().is_some() {
+            self.apply_folder_prefs_for_location(self.tab_bar.active_idx);
+            self.tab_bar.compute_layout(self.layout.tab_strip);
+            self.start_load_for_tab(self.tab_bar.active_idx, false);
+            self.invalidate();
+        }
+    }
+
+    fn go_forward(&mut self) {
+        self.save_active_scroll();
+        if self.active_tab_mut().go_forward().is_some() {
+            self.apply_folder_prefs_for_location(self.tab_bar.active_idx);
+            self.tab_bar.compute_layout(self.layout.tab_strip);
+            self.start_load_for_tab(self.tab_bar.active_idx, false);
+            self.invalidate();
+        }
+    }
+
+    fn go_up(&mut self) {
+        self.save_active_scroll();
+        if self.active_tab_mut().go_up().is_some() {
+            self.apply_folder_prefs_for_location(self.tab_bar.active_idx);
+            self.tab_bar.compute_layout(self.layout.tab_strip);
+            self.start_load_for_tab(self.tab_bar.active_idx, false);
+            self.invalidate();
+        }
+    }
+
+    fn refresh_active_tab(&mut self) {
+        let tab_idx = self.tab_bar.active_idx;
+        if self.tab_bar.tabs[tab_idx].search_active {
+            let q = self.tab_bar.tabs[tab_idx].search_query.clone();
+            self.start_search(q);
+        } else {
+            self.start_load_for_tab(tab_idx, true);
+        }
+        self.shared
+            .borrow()
+            .push_cmd(ControllerCmd::RefreshDrives, Some(self.hwnd));
+        self.invalidate();
+    }
+
+    fn add_and_activate_tab(&mut self, location: Location) {
+        self.save_active_scroll();
+        self.close_inline_edit();
+        let tab_id = self.shared.borrow_mut().alloc_tab_id();
+        let idx = self.tab_bar.add_tab(location);
+        self.tab_extras.push(TabExtra::new(tab_id));
+        self.apply_folder_prefs_for_location(idx);
+        self.tab_bar.compute_layout(self.layout.tab_strip);
+        self.start_load_for_tab(idx, false);
+        self.invalidate();
+    }
+
+    fn close_tab_or_window(&mut self, idx: usize) {
+        self.close_inline_edit();
+        if self.tab_bar.tabs.len() <= 1 {
+            self.shared
+                .borrow()
+                .push_cmd(ControllerCmd::CloseWindow(self.hwnd), Some(self.hwnd));
+            return;
+        }
+        if self.tab_bar.close_tab(idx) {
+            self.tab_extras.remove(idx);
+            self.tab_bar.compute_layout(self.layout.tab_strip);
+            self.sync_ui_from_active_tab();
+            self.invalidate();
+        }
+    }
+
+    fn switch_to_tab(&mut self, idx: usize) {
+        if idx >= self.tab_bar.tabs.len() || idx == self.tab_bar.active_idx {
+            return;
+        }
+        self.save_active_scroll();
+        self.close_inline_edit();
+        self.tab_bar.switch_tab(idx);
+        self.tab_bar.compute_layout(self.layout.tab_strip);
+        self.last_prefetch_key = None;
+        self.sync_ui_from_active_tab();
+        self.invalidate();
+    }
+
+    fn cycle_tab(&mut self, reverse: bool) {
+        if self.tab_bar.tabs.len() <= 1 {
+            return;
+        }
+        self.save_active_scroll();
+        self.close_inline_edit();
+        if reverse {
+            self.tab_bar.prev_tab();
+        } else {
+            self.tab_bar.next_tab();
+        }
+        self.tab_bar.compute_layout(self.layout.tab_strip);
+        self.last_prefetch_key = None;
+        self.sync_ui_from_active_tab();
+        self.invalidate();
+    }
+
+    fn open_address_edit(&mut self) {
+        let initial = location_edit_text(&self.active_tab().location);
+        let rect = self.address_edit_rect();
+        if self
+            .inline_edit
+            .open(
+                self.hwnd,
+                rect,
+                self.dpi,
+                self.theme,
+                InlineEditMode::AddressBar,
+                &initial,
+            )
+            .is_ok()
+        {
+            self.nav_bar.address_editing = true;
+            self.nav_bar.search_editing = false;
+            self.invalidate();
+        }
+    }
+
+    fn open_search_edit(&mut self) {
+        let initial = self.active_tab().search_query.clone();
+        let rect = self.search_edit_rect();
+        if self
+            .inline_edit
+            .open(
+                self.hwnd,
+                rect,
+                self.dpi,
+                self.theme,
+                InlineEditMode::SearchBox,
+                &initial,
+            )
+            .is_ok()
+        {
+            self.nav_bar.search_editing = true;
+            self.nav_bar.address_editing = false;
+            self.invalidate();
+        }
+    }
+
+    fn open_rename_edit(&mut self) {
+        let Location::Path(_) = self.active_tab().location else {
+            return;
+        };
+        if self.active_tab().selection.len() != 1 {
+            return;
+        }
+        let Some(&view_idx) = self.active_tab().selection.iter().next() else {
+            return;
+        };
+        let Some(&entry_idx) = self.active_tab().view_indices.get(view_idx) else {
+            return;
+        };
+        self.viewport.ensure_visible(view_idx, self.active_tab().view_indices.len());
+        let name = self.active_tab().snapshot.name_str(entry_idx as usize).to_string();
+        let is_dir = self
+            .active_tab()
+            .snapshot
+            .entry(entry_idx as usize)
+            .flags
+            .contains(EntryFlags::DIR);
+        let rect = self.rename_edit_rect(view_idx);
+        if self
+            .inline_edit
+            .open(
+                self.hwnd,
+                rect,
+                self.dpi,
+                self.theme,
+                InlineEditMode::Rename {
+                    target_idx: view_idx,
+                    is_dir,
+                },
+                &name,
+            )
+            .is_ok()
+        {
+            self.nav_bar.address_editing = false;
+            self.nav_bar.search_editing = false;
+            self.invalidate();
+        }
+    }
+
+    fn close_inline_edit(&mut self) {
+        if self.inline_edit.is_open() {
+            self.inline_edit.close();
+        }
+        self.nav_bar.address_editing = false;
+        self.nav_bar.search_editing = false;
+    }
+
+    fn start_search(&mut self, query_raw: String) {
+        let tab_idx = self.tab_bar.active_idx;
+        let trimmed = query_raw.trim().to_string();
+        self.tab_bar.tabs[tab_idx].search_query = query_raw;
+
+        if trimmed.is_empty() {
+            self.tab_bar.tabs[tab_idx].search_active = false;
+            self.tab_bar.tabs[tab_idx].cancel_background_work();
+            self.start_load_for_tab(tab_idx, false);
+            return;
+        }
+
+        match self.tab_bar.tabs[tab_idx].location.clone() {
+            Location::Path(root) => {
+                self.tab_bar.tabs[tab_idx].cancel_background_work();
+                self.tab_bar.tabs[tab_idx].search_active = true;
+                self.tab_bar.tabs[tab_idx].snapshot = DirSnapshot::new();
+                self.tab_bar.tabs[tab_idx].view_indices.clear();
+                self.tab_bar.tabs[tab_idx].selection.clear();
+                self.tab_extras[tab_idx].loading = true;
+                let gen = self.tab_bar.tabs[tab_idx].next_generation();
+                let tab_id = self.tab_extras[tab_idx].tab_id;
+                let parsed = parse_search_query(&trimmed);
+                let cancel = Arc::new(AtomicBool::new(false));
+                let mailbox = Arc::clone(&self.shared.borrow().mailbox);
+                let hwnd_raw = hwnd_key(self.hwnd);
+                let handle = start_recursive_search(
+                    root,
+                    parsed,
+                    gen,
+                    cancel,
+                    Box::new(move |g, snap, done| {
+                        if let Ok(mut mb) = mailbox.lock() {
+                            mb.search_batches.push_back(SearchBatchCompletion {
+                                tab_id,
+                                generation: g,
+                                snapshot: snap,
+                                done,
+                            });
+                        }
+                        let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+                        unsafe {
+                            let _ = PostMessageW(Some(hwnd), WM_APP_DRAIN_CMDS, WPARAM(0), LPARAM(0));
+                        }
+                    }),
+                );
+                self.tab_bar.tabs[tab_idx].search_handle = Some(handle);
+                self.sync_ui_from_active_tab();
+            }
+            Location::RecycleBin => {
+                self.tab_bar.tabs[tab_idx].search_active = true;
+                self.rebuild_tab_view_indices(tab_idx);
+                self.sync_ui_from_active_tab();
+            }
+            Location::Home | Location::ThisPc => {}
+        }
+        self.invalidate();
+    }
+
+    fn selected_filesystem_paths(&self) -> Vec<PathBuf> {
+        let tab = self.active_tab();
+        let Location::Path(ref base_dir) = tab.location else {
+            return Vec::new();
+        };
+        let mut sorted_vis: Vec<usize> = tab.selection.iter().copied().collect();
+        sorted_vis.sort_unstable();
+        sorted_vis
+            .into_iter()
+            .filter_map(|vi| tab.view_indices.get(vi))
+            .filter_map(|&ei| ViewportState::entry_full_path(Some(base_dir), &tab.snapshot, ei as usize))
+            .collect()
+    }
+
+    fn selected_recycle_items(&self) -> Vec<RecycleItem> {
+        let tab = self.active_tab();
+        let extra = self.active_extra();
+        let mut sorted_vis: Vec<usize> = tab.selection.iter().copied().collect();
+        sorted_vis.sort_unstable();
+        sorted_vis
+            .into_iter()
+            .filter_map(|vi| tab.view_indices.get(vi))
+            .filter_map(|&ei| extra.recycle_items.get(ei as usize).cloned())
+            .collect()
+    }
+
+    fn activate_selected_item(&mut self) {
+        let loc = self.active_tab().location.clone();
+        if Self::is_home_or_this_pc(&loc) {
+            if let Some(id) = self.home_view.selected {
+                if let Some(target) = self.home_view.card_location(id) {
+                    self.navigate_active_to(target);
+                }
+            }
+            return;
+        }
+        let Location::Path(ref base_dir) = loc else {
+            return;
+        };
+        let tab = self.active_tab();
+        if tab.selection.len() == 1 {
+            if let Some(&vi) = tab.selection.iter().next() {
+                if let Some(&ei) = tab.view_indices.get(vi) {
+                    let entry = tab.snapshot.entry(ei as usize);
+                    if let Some(full_path) =
+                        ViewportState::entry_full_path(Some(base_dir), &tab.snapshot, ei as usize)
+                    {
+                        if entry.flags.contains(EntryFlags::DIR) {
+                            self.navigate_active_to(Location::Path(full_path));
+                        } else {
+                            self.shared.borrow().push_cmd(
+                                ControllerCmd::ExecuteFileOp(FileOpCmd::OpenPath {
+                                    hwnd: self.hwnd,
+                                    path: full_path,
+                                    verb: None,
+                                }),
+                                Some(self.hwnd),
+                            );
+                        }
+                    }
+                }
+            }
+        } else {
+            for p in self.selected_filesystem_paths() {
+                self.shared.borrow().push_cmd(
+                    ControllerCmd::ExecuteFileOp(FileOpCmd::OpenPath {
+                        hwnd: self.hwnd,
+                        path: p,
+                        verb: None,
+                    }),
+                    Some(self.hwnd),
+                );
+            }
+        }
+    }
+
+    fn toggle_details_pane(&mut self) {
+        self.show_details_pane = !self.show_details_pane;
+        {
+            let mut s = self.shared.borrow_mut();
+            s.config.show_details_pane = self.show_details_pane;
+        }
+        self.layout = LayoutMetrics::compute(
+            self.layout.width_dip,
+            self.layout.height_dip,
+            self.nav_width_dip,
+            self.details_width_dip,
+            self.show_details_pane,
+        );
+        self.recompute_all_layouts();
+        self.sync_ui_from_active_tab();
+        let (nw, dw, sd) = (self.nav_width_dip, self.details_width_dip, self.show_details_pane);
+        self.shared.borrow().push_cmd(
+            ControllerCmd::SyncPaneWidths {
+                hwnd: self.hwnd,
+                nav_width_dip: nw,
+                details_width_dip: dw,
+                show_details_pane: sd,
+            },
+            Some(self.hwnd),
+        );
+        self.shared
+            .borrow()
+            .push_cmd(ControllerCmd::SaveConfig, Some(self.hwnd));
+        self.invalidate();
+    }
+
+    fn set_view_mode(&mut self, vm: ViewMode) {
+        self.active_tab_mut().view_mode = vm;
+        self.last_prefetch_key = None;
+        self.save_active_folder_prefs();
+        self.sync_ui_from_active_tab();
+        self.invalidate();
+    }
+
+    fn set_sort(&mut self, col: SortColumn, order: Option<SortOrder>) {
+        let tab_idx = self.tab_bar.active_idx;
+        let next_order = match order {
+            Some(o) => o,
+            None => {
+                if self.tab_bar.tabs[tab_idx].sort_col == col {
+                    if self.tab_bar.tabs[tab_idx].sort_order == SortOrder::Ascending {
+                        SortOrder::Descending
+                    } else {
+                        SortOrder::Ascending
+                    }
+                } else {
+                    SortOrder::Ascending
+                }
+            }
+        };
+        self.tab_bar.tabs[tab_idx].sort_col = col;
+        self.tab_bar.tabs[tab_idx].sort_order = next_order;
+        self.rebuild_tab_view_indices(tab_idx);
+        self.tab_bar.tabs[tab_idx].selection.clear();
+        self.last_prefetch_key = None;
+        self.save_active_folder_prefs();
+        self.sync_ui_from_active_tab();
+        self.invalidate();
+    }
+
+    fn trigger_command_action(&mut self, id: CommandId) {
+        match id {
+            CommandId::New => {
+                if let Some(rect) = self.command_bar.button_rect(CommandId::New) {
+                    let pt = client_dip_to_screen_pt(self.hwnd, rect.x, rect.bottom() + 2.0, self.dpi);
+                    let items = FluentPopupMenu::build_new_menu();
+                    self.shared.borrow().push_cmd(
+                        ControllerCmd::OpenPopup {
+                            hwnd: self.hwnd,
+                            kind: PopupKind::CommandNew,
+                            anchor_x_px: pt.x,
+                            anchor_y_px: pt.y,
+                            items,
+                            open_cmd_btn: Some(CommandId::New),
+                        },
+                        Some(self.hwnd),
+                    );
+                }
+            }
+            CommandId::Cut => {
+                let paths = self.selected_filesystem_paths();
+                if !paths.is_empty() {
+                    self.shared.borrow().push_cmd(
+                        ControllerCmd::ExecuteFileOp(FileOpCmd::CopyToClipboard {
+                            hwnd: self.hwnd,
+                            paths,
+                            effect: ClipboardEffect::Move,
+                        }),
+                        Some(self.hwnd),
+                    );
+                }
+            }
+            CommandId::Copy => {
+                let paths = self.selected_filesystem_paths();
+                if !paths.is_empty() {
+                    self.shared.borrow().push_cmd(
+                        ControllerCmd::ExecuteFileOp(FileOpCmd::CopyToClipboard {
+                            hwnd: self.hwnd,
+                            paths,
+                            effect: ClipboardEffect::Copy,
+                        }),
+                        Some(self.hwnd),
+                    );
+                }
+            }
+            CommandId::Paste => {
+                if let Location::Path(dest_dir) = self.active_tab().location.clone() {
+                    self.shared.borrow().push_cmd(
+                        ControllerCmd::ExecuteFileOp(FileOpCmd::Paste {
+                            hwnd: self.hwnd,
+                            dest_dir,
+                        }),
+                        Some(self.hwnd),
+                    );
+                }
+            }
+            CommandId::Rename => self.open_rename_edit(),
+            CommandId::Delete => self.trigger_delete(false),
+            CommandId::Restore => {
+                let items = self.selected_recycle_items();
+                if !items.is_empty() {
+                    let tab_id = self.active_extra().tab_id;
+                    self.shared.borrow().push_cmd(
+                        ControllerCmd::ExecuteFileOp(FileOpCmd::RestoreRecycle {
+                            hwnd: self.hwnd,
+                            tab_id,
+                            items,
+                        }),
+                        Some(self.hwnd),
+                    );
+                }
+            }
+            CommandId::EmptyRecycleBin => {
+                let tab_id = self.active_extra().tab_id;
+                self.shared.borrow().push_cmd(
+                    ControllerCmd::ExecuteFileOp(FileOpCmd::EmptyRecycle {
+                        hwnd: self.hwnd,
+                        tab_id,
+                    }),
+                    Some(self.hwnd),
+                );
+            }
+            CommandId::Sort => {
+                if let Some(rect) = self.command_bar.button_rect(CommandId::Sort) {
+                    let pt = client_dip_to_screen_pt(self.hwnd, rect.x, rect.bottom() + 2.0, self.dpi);
+                    let tab = self.active_tab();
+                    let items = FluentPopupMenu::build_sort_menu(
+                        tab.sort_col,
+                        tab.sort_order,
+                        matches!(tab.location, Location::RecycleBin),
+                    );
+                    self.shared.borrow().push_cmd(
+                        ControllerCmd::OpenPopup {
+                            hwnd: self.hwnd,
+                            kind: PopupKind::CommandSort,
+                            anchor_x_px: pt.x,
+                            anchor_y_px: pt.y,
+                            items,
+                            open_cmd_btn: Some(CommandId::Sort),
+                        },
+                        Some(self.hwnd),
+                    );
+                }
+            }
+            CommandId::View => {
+                if let Some(rect) = self.command_bar.button_rect(CommandId::View) {
+                    let pt = client_dip_to_screen_pt(self.hwnd, rect.x, rect.bottom() + 2.0, self.dpi);
+                    let items = FluentPopupMenu::build_view_menu(
+                        self.active_tab().view_mode,
+                        self.show_details_pane,
+                    );
+                    self.shared.borrow().push_cmd(
+                        ControllerCmd::OpenPopup {
+                            hwnd: self.hwnd,
+                            kind: PopupKind::CommandView,
+                            anchor_x_px: pt.x,
+                            anchor_y_px: pt.y,
+                            items,
+                            open_cmd_btn: Some(CommandId::View),
+                        },
+                        Some(self.hwnd),
+                    );
+                }
+            }
+            CommandId::More => {
+                if let Some(rect) = self.command_bar.button_rect(CommandId::More) {
+                    let pt = client_dip_to_screen_pt(self.hwnd, rect.x, rect.bottom() + 2.0, self.dpi);
+                    let (sh, se) = {
+                        let s = self.shared.borrow();
+                        (s.config.show_hidden, s.config.show_extensions)
+                    };
+                    let items = FluentPopupMenu::build_more_menu(sh, se);
+                    self.shared.borrow().push_cmd(
+                        ControllerCmd::OpenPopup {
+                            hwnd: self.hwnd,
+                            kind: PopupKind::CommandMore,
+                            anchor_x_px: pt.x,
+                            anchor_y_px: pt.y,
+                            items,
+                            open_cmd_btn: Some(CommandId::More),
+                        },
+                        Some(self.hwnd),
+                    );
+                }
+            }
+            CommandId::DetailsPane => self.toggle_details_pane(),
+        }
+    }
+
+    fn trigger_delete(&mut self, permanent: bool) {
+        if matches!(self.active_tab().location, Location::RecycleBin) {
+            // In Recycle Bin, Delete offers Empty or Restore via context menu; only permanent empty
+            return;
+        }
+        let paths = self.selected_filesystem_paths();
+        if !paths.is_empty() {
+            self.shared.borrow().push_cmd(
+                ControllerCmd::ExecuteFileOp(FileOpCmd::Delete {
+                    hwnd: self.hwnd,
+                    paths,
+                    permanent,
+                }),
+                Some(self.hwnd),
+            );
+        }
+    }
+
+    fn handle_inline_edit_events(&mut self) {
+        let mut events = Vec::new();
+        while let Some(ev) = self.inline_edit.pop_event() {
+            events.push(ev);
+        }
+        for ev in events {
+            match ev {
+                InlineEditEvent::CommitAddress(raw) => {
+                    self.close_inline_edit();
+                    unsafe {
+                        let _ = SetFocus(Some(self.hwnd));
+                    }
+                    if let Some(target) = parse_address_input(&raw) {
+                        self.navigate_active_to(target);
+                    }
+                }
+                InlineEditEvent::CommitSearch(q) => {
+                    self.close_inline_edit();
+                    unsafe {
+                        let _ = SetFocus(Some(self.hwnd));
+                    }
+                    self.start_search(q);
+                }
+                InlineEditEvent::SearchTextChanged(q) => {
+                    self.start_search(q);
+                }
+                InlineEditEvent::CommitRename { target_idx, new_name } => {
+                    self.close_inline_edit();
+                    unsafe {
+                        let _ = SetFocus(Some(self.hwnd));
+                    }
+                    let tab_id = self.active_extra().tab_id;
+                    if let Location::Path(ref base_dir) = self.active_tab().location {
+                        if let Some(&ei) = self.active_tab().view_indices.get(target_idx) {
+                            if let Some(old_path) = ViewportState::entry_full_path(
+                                Some(base_dir),
+                                &self.active_tab().snapshot,
+                                ei as usize,
+                            ) {
+                                self.shared.borrow().push_cmd(
+                                    ControllerCmd::ExecuteFileOp(FileOpCmd::Rename {
+                                        hwnd: self.hwnd,
+                                        tab_id,
+                                        item_path: old_path,
+                                        new_name,
+                                    }),
+                                    Some(self.hwnd),
+                                );
+                            }
+                        }
+                    }
+                }
+                InlineEditEvent::ValidationFailed(_) => {
+                    self.invalidate();
+                }
+                InlineEditEvent::Cancelled => {
+                    self.close_inline_edit();
+                    unsafe {
+                        let _ = SetFocus(Some(self.hwnd));
+                    }
+                    self.invalidate();
+                }
+            }
+        }
+    }
+
+    fn invalidate(&self) {
+        if !self.hwnd.is_invalid() {
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+    }
+}
+
+struct ExplorerWindowHandler {
+    model: Rc<RefCell<WindowModel>>,
+}
+
+impl WindowEventHandler for ExplorerWindowHandler {
+    fn on_paint(&mut self, ctx: &mut PaintContext<'_>) {
+        let Ok(mut m) = self.model.try_borrow_mut() else {
+            return;
+        };
+        m.hwnd = ctx.hwnd;
+        m.dpi = ctx.dpi;
+        m.theme = *ctx.theme;
+
+        let layout = LayoutMetrics::compute(
+            ctx.layout.width_dip,
+            ctx.layout.height_dip,
+            m.nav_width_dip,
+            m.details_width_dip,
+            m.show_details_pane,
+        );
+        if m.layout != layout {
+            m.layout = layout;
+            m.recompute_all_layouts();
+        }
+
+        // Paint workspace pane backgrounds & hairline separators using our up-to-date layout
+        // (supports immediate live splitter drag and Details Pane toggle).
+        ctx.rt.fill_rect(layout.nav_pane, ctx.theme.surface_secondary);
+        ctx.rt.fill_rect(layout.nav_splitter, ctx.theme.surface_secondary);
+        ctx.rt.fill_rect(layout.viewport, ctx.theme.surface_base);
+        if layout.details_pane.width > 0.0 {
+            ctx.rt.fill_rect(layout.details_splitter, ctx.theme.surface_secondary);
+            ctx.rt.fill_rect(layout.details_pane, ctx.theme.surface_secondary);
+        }
+        ctx.rt.fill_rect(layout.status_bar, ctx.theme.surface_secondary);
+        ctx.rt.draw_line(
+            0.0,
+            layout.command_bar.bottom(),
+            layout.width_dip,
+            layout.command_bar.bottom(),
+            ctx.theme.border_hairline,
+            1.0,
+        );
+        ctx.rt.draw_line(
+            layout.nav_splitter.x,
+            layout.nav_splitter.y,
+            layout.nav_splitter.x,
+            layout.nav_splitter.bottom(),
+            ctx.theme.border_hairline,
+            1.0,
+        );
+        if layout.details_pane.width > 0.0 {
+            ctx.rt.draw_line(
+                layout.details_splitter.x,
+                layout.details_splitter.y,
+                layout.details_splitter.x,
+                layout.details_splitter.bottom(),
+                ctx.theme.border_hairline,
+                1.0,
+            );
+        }
+        ctx.rt.draw_line(
+            0.0,
+            layout.status_bar.y,
+            layout.width_dip,
+            layout.status_bar.y,
+            ctx.theme.border_hairline,
+            1.0,
+        );
+
+        // Tier 1: Tab bar
+        m.tab_bar
+            .render(ctx.rt, ctx.graphics, ctx.theme, layout.tab_strip);
+
+        // Tier 2: Nav bar
+        m.nav_bar.render(ctx.rt, ctx.graphics, ctx.theme, &layout);
+
+        // Tier 3: Command bar
+        m.command_bar
+            .render(ctx.rt, ctx.graphics, ctx.theme, layout.command_bar);
+
+        // Left Nav Pane
+        let active_loc = m.active_tab().location.clone();
+        m.nav_pane
+            .render(ctx.rt, ctx.graphics, ctx.theme, &active_loc);
+
+        // Content Viewport or Home/ThisPC
+        if WindowModel::is_home_or_this_pc(&active_loc) {
+            m.home_view.render(ctx.rt, ctx.graphics, ctx.theme);
+        } else {
+            let icon_cache = Arc::clone(&m.shared.borrow().icon_cache);
+            let focused = m.window_focused;
+            let dpi = ctx.dpi;
+            let base_dir = match active_loc {
+                Location::Path(ref p) => Some(p.clone()),
+                _ => None,
+            };
+            let idx = m.tab_bar.active_idx;
+            let ModelParts {
+                tab_bar,
+                viewport,
+                details_pane,
+                status_bar,
+                inline_edit,
+                ..
+            } = split_model(&mut m);
+            let tab = &tab_bar.tabs[idx];
+            viewport.render(
+                ctx.rt,
+                ctx.graphics,
+                ctx.theme,
+                &tab.snapshot,
+                &tab.view_indices,
+                &tab.selection,
+                base_dir.as_deref(),
+                &icon_cache,
+                dpi,
+                focused,
+            );
+            if layout.details_pane.width > 0.0 {
+                details_pane.render(
+                    ctx.rt,
+                    ctx.graphics,
+                    ctx.theme,
+                    &tab.location,
+                    &tab.snapshot,
+                    &tab.view_indices,
+                    &tab.selection,
+                    base_dir.as_deref(),
+                    &icon_cache,
+                    dpi,
+                );
+            }
+            status_bar.render(ctx.rt, ctx.graphics, ctx.theme, layout.status_bar);
+            inline_edit.render_validation_tooltip(ctx.rt, ctx.graphics, ctx.theme);
+            return;
+        }
+
+        // Details pane + Status bar for Home/ThisPC
+        if layout.details_pane.width > 0.0 {
+            let icon_cache = Arc::clone(&m.shared.borrow().icon_cache);
+            let idx = m.tab_bar.active_idx;
+            let ModelParts {
+                tab_bar,
+                details_pane,
+                ..
+            } = split_model(&mut m);
+            let tab = &tab_bar.tabs[idx];
+            details_pane.render(
+                ctx.rt,
+                ctx.graphics,
+                ctx.theme,
+                &tab.location,
+                &tab.snapshot,
+                &tab.view_indices,
+                &tab.selection,
+                None,
+                &icon_cache,
+                ctx.dpi,
+            );
+        }
+        m.status_bar
+            .render(ctx.rt, ctx.graphics, ctx.theme, layout.status_bar);
+        m.inline_edit
+            .render_validation_tooltip(ctx.rt, ctx.graphics, ctx.theme);
+    }
+
+    fn on_resize(&mut self, layout: &LayoutMetrics, dpi: u32) {
+        let Ok(mut m) = self.model.try_borrow_mut() else {
+            return;
+        };
+        m.dpi = dpi;
+        m.layout = LayoutMetrics::compute(
+            layout.width_dip,
+            layout.height_dip,
+            m.nav_width_dip,
+            m.details_width_dip,
+            m.show_details_pane,
+        );
+        m.recompute_all_layouts();
+        m.trigger_visible_thumbnails_if_needed();
+        m.invalidate();
+    }
+
+    fn on_dpi_changed(&mut self, dpi: u32, layout: &LayoutMetrics) {
+        let Ok(mut m) = self.model.try_borrow_mut() else {
+            return;
+        };
+        m.dpi = dpi;
+        m.layout = LayoutMetrics::compute(
+            layout.width_dip,
+            layout.height_dip,
+            m.nav_width_dip,
+            m.details_width_dip,
+            m.show_details_pane,
+        );
+        m.last_prefetch_key = None;
+        m.recompute_all_layouts();
+        m.trigger_visible_thumbnails_if_needed();
+    }
+
+    fn on_theme_changed(&mut self, theme: &ThemeTokens) {
+        let Ok(mut m) = self.model.try_borrow_mut() else {
+            return;
+        };
+        m.theme = *theme;
+        m.inline_edit.apply_theme(*theme);
+    }
+
+    fn interactive_tab_rects(&self) -> Vec<Rect> {
+        self.model
+            .try_borrow()
+            .map(|m| m.tab_bar.interactive_rects())
+            .unwrap_or_default()
+    }
+
+    fn on_mouse_move(&mut self, x_dip: f32, y_dip: f32, _modifiers: u32) -> bool {
+        let Ok(mut m) = self.model.try_borrow_mut() else {
+            return false;
+        };
+        let mut dirty = false;
+
+        if m.dragging_nav_splitter {
+            let max_w = (m.layout.width_dip * 0.45).clamp(NAV_MIN_WIDTH_DIP, NAV_MAX_WIDTH_DIP);
+            m.nav_width_dip = x_dip.clamp(NAV_MIN_WIDTH_DIP, max_w);
+            m.layout = LayoutMetrics::compute(
+                m.layout.width_dip,
+                m.layout.height_dip,
+                m.nav_width_dip,
+                m.details_width_dip,
+                m.show_details_pane,
+            );
+            m.recompute_all_layouts();
+            m.hover_cursor_resize = true;
+            return true;
+        }
+        if m.dragging_details_splitter {
+            let max_w = (m.layout.width_dip * 0.45).clamp(DETAILS_MIN_WIDTH_DIP, DETAILS_MAX_WIDTH_DIP);
+            m.details_width_dip = (m.layout.width_dip - x_dip).clamp(DETAILS_MIN_WIDTH_DIP, max_w);
+            m.layout = LayoutMetrics::compute(
+                m.layout.width_dip,
+                m.layout.height_dip,
+                m.nav_width_dip,
+                m.details_width_dip,
+                m.show_details_pane,
+            );
+            m.recompute_all_layouts();
+            m.hover_cursor_resize = true;
+            return true;
+        }
+
+        // Tab drag
+        let screen_pt = get_cursor_screen_pt();
+        match m.tab_bar.update_drag(x_dip, y_dip, screen_pt) {
+            TabDragAction::Reordered { from, to } => {
+                m.tab_extras.swap(from, to);
+                dirty = true;
+            }
+            TabDragAction::TearOff(tab_idx, pt) => {
+                m.shared.borrow().push_cmd(
+                    ControllerCmd::TearOffTab {
+                        source_hwnd: m.hwnd,
+                        tab_idx,
+                        screen_pt: pt,
+                    },
+                    Some(m.hwnd),
+                );
+                dirty = true;
+            }
+            TabDragAction::None => {}
+        }
+
+        // Column resize in viewport
+        if m.viewport.is_resizing_column() && m.viewport.update_column_resize(x_dip) {
+            m.hover_cursor_resize = true;
+            return true;
+        }
+
+        // Marquee drag in viewport
+        if m.viewport.is_marquee_active() {
+            let idx = m.tab_bar.active_idx;
+            let ModelParts {
+                tab_bar, viewport, ..
+            } = split_model(&mut m);
+            let tab = &mut tab_bar.tabs[idx];
+            viewport.update_marquee(x_dip, y_dip, tab.view_indices.len(), &mut tab.selection);
+            m.sync_ui_from_active_tab();
+            return true;
+        }
+
+        // Pending item drag -> StartDragDrop
+        if let Some(pending) = m.pending_item_drag {
+            if !pending.started {
+                let dx = x_dip - pending.start_x_dip;
+                let dy = y_dip - pending.start_y_dip;
+                if dx * dx + dy * dy >= DRAG_START_THRESHOLD_DIP * DRAG_START_THRESHOLD_DIP {
+                    m.pending_item_drag = None;
+                    let paths = m.selected_filesystem_paths();
+                    if !paths.is_empty() {
+                        m.shared.borrow().push_cmd(
+                            ControllerCmd::StartDragDrop {
+                                hwnd: m.hwnd,
+                                paths,
+                            },
+                            Some(m.hwnd),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Scrollbar drag in viewport
+        if m.viewport.scrollbar.dragging {
+            let item_count = m.active_tab().view_indices.len();
+            let body = m.viewport.body_rect();
+            let content_h = m.viewport.content_height(item_count);
+            let cur_scroll = m.viewport.scroll_offset;
+            let (_, next_s) = m.viewport.scrollbar.on_mouse_move(
+                body,
+                x_dip,
+                y_dip,
+                content_h,
+                body.height,
+                cur_scroll,
+            );
+            if let Some(s) = next_s {
+                m.viewport.scroll_offset = s;
+                m.trigger_visible_thumbnails_if_needed();
+                return true;
+            }
+        }
+
+        // Hover states across regions
+        let next_tab_hover = if m.layout.tab_strip.contains(x_dip, y_dip) {
+            Some(m.tab_bar.hit_test(x_dip, y_dip))
+        } else {
+            None
+        };
+        if m.tab_bar.hovered != next_tab_hover {
+            m.tab_bar.hovered = next_tab_hover;
+            dirty = true;
+        }
+
+        let next_nav_hover = if m.layout.nav_bar.contains(x_dip, y_dip) {
+            m.nav_bar.hit_test(x_dip, y_dip)
+        } else {
+            None
+        };
+        if m.nav_bar.hovered != next_nav_hover {
+            m.nav_bar.hovered = next_nav_hover;
+            dirty = true;
+        }
+
+        let next_cmd_hover = if m.layout.command_bar.contains(x_dip, y_dip) {
+            m.command_bar.hit_test(x_dip, y_dip)
+        } else {
+            None
+        };
+        if m.command_bar.hovered != next_cmd_hover {
+            m.command_bar.hovered = next_cmd_hover;
+            dirty = true;
+        }
+
+        let next_status_hover = if m.layout.status_bar.contains(x_dip, y_dip) {
+            m.status_bar.hit_test(x_dip, y_dip)
+        } else {
+            None
+        };
+        if m.status_bar.hovered != next_status_hover {
+            m.status_bar.hovered = next_status_hover;
+            dirty = true;
+        }
+
+        if m.nav_pane.on_mouse_move(x_dip, y_dip) {
+            dirty = true;
+        }
+        if m.layout.details_pane.width > 0.0 && m.details_pane.on_mouse_move(x_dip, y_dip) {
+            dirty = true;
+        }
+
+        let is_home = WindowModel::is_home_or_this_pc(&m.active_tab().location);
+        let mut resize_cursor = m.layout.nav_splitter.contains(x_dip, y_dip)
+            || (m.layout.details_pane.width > 0.0 && m.layout.details_splitter.contains(x_dip, y_dip));
+
+        if is_home {
+            if m.home_view.on_mouse_move(x_dip, y_dip) {
+                dirty = true;
+            }
+        } else {
+            let item_count = m.active_tab().view_indices.len();
+            let body = m.viewport.body_rect();
+            let content_h = m.viewport.content_height(item_count);
+            let cur_scroll = m.viewport.scroll_offset;
+            let (sb_chg, _) = m.viewport.scrollbar.on_mouse_move(
+                body,
+                x_dip,
+                y_dip,
+                content_h,
+                body.height,
+                cur_scroll,
+            );
+            if sb_chg {
+                dirty = true;
+            }
+
+            let hit = m.viewport.hit_test(x_dip, y_dip, item_count);
+            let (nh_idx, nh_hdr, nh_div) = match hit {
+                Some(ViewportHit::Item(i)) => (Some(i), None, None),
+                Some(ViewportHit::ColumnHeader(i)) => (None, Some(i), None),
+                Some(ViewportHit::ColumnDivider(i)) => {
+                    resize_cursor = true;
+                    (None, None, Some(i))
+                }
+                _ => (None, None, None),
+            };
+            if m.viewport.hovered_idx != nh_idx
+                || m.viewport.hovered_header != nh_hdr
+                || m.viewport.hovered_divider != nh_div
+            {
+                m.viewport.hovered_idx = nh_idx;
+                m.viewport.hovered_header = nh_hdr;
+                m.viewport.hovered_divider = nh_div;
+                dirty = true;
+            }
+        }
+
+        m.hover_cursor_resize = resize_cursor;
+        dirty
+    }
+
+    fn on_mouse_leave(&mut self) {
+        let Ok(mut m) = self.model.try_borrow_mut() else {
+            return;
+        };
+        m.tab_bar.hovered = None;
+        m.nav_bar.hovered = None;
+        m.command_bar.hovered = None;
+        m.status_bar.hovered = None;
+        m.nav_pane.on_mouse_leave();
+        m.home_view.on_mouse_leave();
+        m.viewport.hovered_idx = None;
+        m.viewport.hovered_header = None;
+        m.viewport.hovered_divider = None;
+        m.viewport.scrollbar.hovered = false;
+        m.hover_cursor_resize = false;
+    }
+
+    fn on_mouse_down(
+        &mut self,
+        button: MouseButton,
+        x_dip: f32,
+        y_dip: f32,
+        modifiers: u32,
+        click_count: u32,
+    ) -> bool {
+        let Ok(mut m) = self.model.try_borrow_mut() else {
+            return false;
+        };
+        unsafe {
+            let _ = SetFocus(Some(m.hwnd));
+        }
+        if m.inline_edit.is_open() {
+            m.close_inline_edit();
+        }
+        if let Some(p) = m.active_popup.take() {
+            p.close();
+        }
+        m.command_bar.open_menu = None;
+
+        let ctrl = (modifiers & 0x0008) != 0 || is_key_down(VK_CONTROL.0);
+        let shift = (modifiers & 0x0004) != 0 || is_key_down(VK_SHIFT.0);
+
+        // Middle click on tab closes it
+        if button == MouseButton::Middle && m.layout.tab_strip.contains(x_dip, y_dip) {
+            if let TabHit::Tab(idx) = m.tab_bar.hit_test(x_dip, y_dip) {
+                m.close_tab_or_window(idx);
+                return true;
+            }
+            return false;
+        }
+
+        // Right click handling
+        if button == MouseButton::Right {
+            if m.layout.nav_bar.contains(x_dip, y_dip) {
+                match m.nav_bar.hit_test(x_dip, y_dip) {
+                    Some(NavHit::Back) if !m.active_tab().back.is_empty() => {
+                        let entries: Vec<(String, Location)> = m
+                            .active_tab()
+                            .back
+                            .iter()
+                            .rev()
+                            .take(10)
+                            .map(|l| (location_title(l), l.clone()))
+                            .collect();
+                        let pt = client_dip_to_screen_pt(
+                            m.hwnd,
+                            m.nav_bar.back_rect.x,
+                            m.nav_bar.back_rect.bottom() + 2.0,
+                            m.dpi,
+                        );
+                        m.shared.borrow().push_cmd(
+                            ControllerCmd::OpenPopup {
+                                hwnd: m.hwnd,
+                                kind: PopupKind::History,
+                                anchor_x_px: pt.x,
+                                anchor_y_px: pt.y,
+                                items: FluentPopupMenu::build_history_menu(&entries),
+                                open_cmd_btn: None,
+                            },
+                            Some(m.hwnd),
+                        );
+                        return true;
+                    }
+                    Some(NavHit::Forward) if !m.active_tab().forward.is_empty() => {
+                        let entries: Vec<(String, Location)> = m
+                            .active_tab()
+                            .forward
+                            .iter()
+                            .rev()
+                            .take(10)
+                            .map(|l| (location_title(l), l.clone()))
+                            .collect();
+                        let pt = client_dip_to_screen_pt(
+                            m.hwnd,
+                            m.nav_bar.forward_rect.x,
+                            m.nav_bar.forward_rect.bottom() + 2.0,
+                            m.dpi,
+                        );
+                        m.shared.borrow().push_cmd(
+                            ControllerCmd::OpenPopup {
+                                hwnd: m.hwnd,
+                                kind: PopupKind::History,
+                                anchor_x_px: pt.x,
+                                anchor_y_px: pt.y,
+                                items: FluentPopupMenu::build_history_menu(&entries),
+                                open_cmd_btn: None,
+                            },
+                            Some(m.hwnd),
+                        );
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+
+            if m.layout.nav_pane.contains(x_dip, y_dip) {
+                if let Some(NavPaneHit::Row(vis_idx)) = m.nav_pane.hit_test(x_dip, y_dip) {
+                    let node_id = m.nav_pane.visible_ids[vis_idx];
+                    if let NavNodeTarget::Location(Location::Path(ref p)) = m.nav_pane.nodes[node_id].target {
+                        let screen_pt = client_dip_to_screen_pt(m.hwnd, x_dip, y_dip, m.dpi);
+                        m.shared.borrow().push_cmd(
+                            ControllerCmd::OpenShellContextMenu {
+                                hwnd: m.hwnd,
+                                paths: vec![p.clone()],
+                                screen_pt,
+                            },
+                            Some(m.hwnd),
+                        );
+                        return true;
+                    }
+                }
+            }
+
+            if m.layout.viewport.contains(x_dip, y_dip) {
+                let loc = m.active_tab().location.clone();
+                let screen_pt = client_dip_to_screen_pt(m.hwnd, x_dip, y_dip, m.dpi);
+                if WindowModel::is_home_or_this_pc(&loc) {
+                    if let Some(HomeViewHit::Card(id)) = m.home_view.hit_test(x_dip, y_dip) {
+                        m.home_view.selected = Some(id);
+                        if let Some(p) = m.home_view.card_path(id).cloned() {
+                            m.shared.borrow().push_cmd(
+                                ControllerCmd::OpenShellContextMenu {
+                                    hwnd: m.hwnd,
+                                    paths: vec![p],
+                                    screen_pt,
+                                },
+                                Some(m.hwnd),
+                            );
+                        }
+                        m.sync_ui_from_active_tab();
+                        return true;
+                    }
+                    return false;
+                }
+
+                let item_count = m.active_tab().view_indices.len();
+                match m.viewport.hit_test(x_dip, y_dip, item_count) {
+                    Some(ViewportHit::Item(view_idx)) => {
+                        if !m.active_tab().selection.contains(&view_idx) {
+                            let idx = m.tab_bar.active_idx;
+                            let ModelParts {
+                                tab_bar, viewport, ..
+                            } = split_model(&mut m);
+                            viewport.click_item(view_idx, false, false, &mut tab_bar.tabs[idx].selection);
+                            m.sync_ui_from_active_tab();
+                        }
+                        if matches!(loc, Location::RecycleBin) {
+                            let has_sel = !m.active_tab().selection.is_empty();
+                            m.shared.borrow().push_cmd(
+                                ControllerCmd::OpenRecycleContextMenu {
+                                    hwnd: m.hwnd,
+                                    screen_pt,
+                                    has_selection: has_sel,
+                                    item_count,
+                                },
+                                Some(m.hwnd),
+                            );
+                        } else {
+                            let paths = m.selected_filesystem_paths();
+                            if !paths.is_empty() {
+                                m.shared.borrow().push_cmd(
+                                    ControllerCmd::OpenShellContextMenu {
+                                        hwnd: m.hwnd,
+                                        paths,
+                                        screen_pt,
+                                    },
+                                    Some(m.hwnd),
+                                );
+                            }
+                        }
+                        return true;
+                    }
+                    Some(ViewportHit::Background) => {
+                        m.active_tab_mut().selection.clear();
+                        m.sync_ui_from_active_tab();
+                        if let Location::Path(dir) = loc {
+                            m.shared.borrow().push_cmd(
+                                ControllerCmd::OpenShellContextMenu {
+                                    hwnd: m.hwnd,
+                                    paths: vec![dir],
+                                    screen_pt,
+                                },
+                                Some(m.hwnd),
+                            );
+                        } else if matches!(loc, Location::RecycleBin) {
+                            m.shared.borrow().push_cmd(
+                                ControllerCmd::OpenRecycleContextMenu {
+                                    hwnd: m.hwnd,
+                                    screen_pt,
+                                    has_selection: false,
+                                    item_count,
+                                },
+                                Some(m.hwnd),
+                            );
+                        }
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            return false;
+        }
+
+        if button != MouseButton::Left {
+            return false;
+        }
+
+        // Splitters
+        if m.layout.nav_splitter.contains(x_dip, y_dip) {
+            m.dragging_nav_splitter = true;
+            return true;
+        }
+        if m.layout.details_pane.width > 0.0 && m.layout.details_splitter.contains(x_dip, y_dip) {
+            m.dragging_details_splitter = true;
+            return true;
+        }
+
+        // Tier 1: Tab bar
+        if m.layout.tab_strip.contains(x_dip, y_dip) {
+            let hit = m.tab_bar.hit_test(x_dip, y_dip);
+            m.tab_bar.pressed = Some(hit);
+            match hit {
+                TabHit::Tab(idx) => {
+                    m.switch_to_tab(idx);
+                    m.tab_bar.begin_drag(idx, x_dip, y_dip);
+                    m.dragging_tab = true;
+                }
+                TabHit::AddButton => {
+                    m.add_and_activate_tab(Location::Home);
+                }
+                TabHit::CloseButton(idx) => {
+                    m.close_tab_or_window(idx);
+                }
+                TabHit::Empty => {}
+            }
+            return true;
+        }
+
+        // Tier 2: Nav bar
+        if m.layout.nav_bar.contains(x_dip, y_dip) {
+            if let Some(hit) = m.nav_bar.hit_test(x_dip, y_dip) {
+                m.nav_bar.pressed = Some(hit);
+                match hit {
+                    NavHit::Back => m.go_back(),
+                    NavHit::Forward => m.go_forward(),
+                    NavHit::Up => m.go_up(),
+                    NavHit::Refresh => m.refresh_active_tab(),
+                    NavHit::BreadcrumbLabel(i) => {
+                        if let Some(seg) = m.nav_bar.segments.get(i).cloned() {
+                            m.navigate_active_to(seg.target);
+                        }
+                    }
+                    NavHit::BreadcrumbChevron(i) => {
+                        if let Some(seg) = m.nav_bar.segments.get(i).cloned() {
+                            let child_path = m.nav_bar.segments.get(i + 1).and_then(|next| {
+                                if let Location::Path(ref p) = next.target {
+                                    Some(p.clone())
+                                } else {
+                                    None
+                                }
+                            });
+                            let pt = client_dip_to_screen_pt(
+                                m.hwnd,
+                                seg.chevron_rect.x,
+                                seg.chevron_rect.bottom() + 2.0,
+                                m.dpi,
+                            );
+                            match seg.target {
+                                Location::ThisPc => {
+                                    let drives = m.shared.borrow().drives.clone();
+                                    let siblings: Vec<(String, Location, bool)> = drives
+                                        .into_iter()
+                                        .map(|d| {
+                                            let p = PathBuf::from(&d.root);
+                                            let is_cur = child_path.as_ref() == Some(&p);
+                                            let label = if d.label.is_empty() {
+                                                d.root.trim_end_matches('\\').to_string()
+                                            } else {
+                                                format!("{} ({})", d.label, d.root.trim_end_matches('\\'))
+                                            };
+                                            (label, Location::Path(p), is_cur)
+                                        })
+                                        .collect();
+                                    if !siblings.is_empty() {
+                                        m.shared.borrow().push_cmd(
+                                            ControllerCmd::OpenPopup {
+                                                hwnd: m.hwnd,
+                                                kind: PopupKind::Sibling,
+                                                anchor_x_px: pt.x,
+                                                anchor_y_px: pt.y,
+                                                items: FluentPopupMenu::build_sibling_menu(&siblings),
+                                                open_cmd_btn: None,
+                                            },
+                                            Some(m.hwnd),
+                                        );
+                                    }
+                                }
+                                Location::Path(parent_path) => {
+                                    m.shared.borrow().push_cmd(
+                                        ControllerCmd::ExecuteFileOp(
+                                            FileOpCmd::RequestBreadcrumbSubdirs {
+                                                hwnd: m.hwnd,
+                                                parent_path,
+                                                current_child: child_path,
+                                                anchor_x_px: pt.x,
+                                                anchor_y_px: pt.y,
+                                            },
+                                        ),
+                                        Some(m.hwnd),
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    NavHit::BreadcrumbOverflow => {
+                        let entries: Vec<(String, Location)> = m
+                            .nav_bar
+                            .overflow_segments
+                            .iter()
+                            .map(|s| (s.label.clone(), s.target.clone()))
+                            .collect();
+                        if !entries.is_empty() {
+                            let pt = client_dip_to_screen_pt(
+                                m.hwnd,
+                                m.nav_bar.overflow_rect.x,
+                                m.nav_bar.overflow_rect.bottom() + 2.0,
+                                m.dpi,
+                            );
+                            m.shared.borrow().push_cmd(
+                                ControllerCmd::OpenPopup {
+                                    hwnd: m.hwnd,
+                                    kind: PopupKind::History,
+                                    anchor_x_px: pt.x,
+                                    anchor_y_px: pt.y,
+                                    items: FluentPopupMenu::build_history_menu(&entries),
+                                    open_cmd_btn: None,
+                                },
+                                Some(m.hwnd),
+                            );
+                        }
+                    }
+                    NavHit::AddressBarBackground => m.open_address_edit(),
+                    NavHit::SearchClear => {
+                        m.close_inline_edit();
+                        m.start_search(String::new());
+                    }
+                    NavHit::SearchBox => m.open_search_edit(),
+                }
+                return true;
+            }
+        }
+
+        // Tier 3: Command bar
+        if m.layout.command_bar.contains(x_dip, y_dip) {
+            if let Some(id) = m.command_bar.hit_test(x_dip, y_dip) {
+                if m.command_bar.is_enabled(id) {
+                    m.command_bar.pressed = Some(id);
+                    m.trigger_command_action(id);
+                }
+                return true;
+            }
+        }
+
+        // Tier 4: Status bar
+        if m.layout.status_bar.contains(x_dip, y_dip) {
+            if let Some(hit) = m.status_bar.hit_test(x_dip, y_dip) {
+                m.status_bar.pressed = Some(hit);
+                match hit {
+                    StatusBarHit::DetailsView => m.set_view_mode(ViewMode::Details),
+                    StatusBarHit::LargeIconsView => m.set_view_mode(ViewMode::LargeIcons),
+                }
+                return true;
+            }
+        }
+
+        // Left Nav Pane
+        if m.layout.nav_pane.contains(x_dip, y_dip) {
+            if let Some(action) = m.nav_pane.on_mouse_down(x_dip, y_dip) {
+                match action {
+                    NavPaneAction::None => {}
+                    NavPaneAction::Navigate(loc) => m.navigate_active_to(loc),
+                    NavPaneAction::OpenNetwork => {
+                        m.shared.borrow().push_cmd(
+                            ControllerCmd::ExecuteFileOp(FileOpCmd::OpenNetwork(m.hwnd)),
+                            Some(m.hwnd),
+                        );
+                    }
+                    NavPaneAction::RequestSubdirs { node_id, path } => {
+                        let mailbox = Arc::clone(&m.shared.borrow().mailbox);
+                        let hwnd_raw = hwnd_key(m.hwnd);
+                        let _ = std::thread::Builder::new()
+                            .name("nav-subdirs".to_string())
+                            .spawn(move || {
+                                let result = list_subdirs(&path);
+                                if let Ok(mut mb) = mailbox.lock() {
+                                    mb.subdirs.push_back(SubdirsCompletion {
+                                        hwnd_raw,
+                                        node_id,
+                                        path,
+                                        result,
+                                    });
+                                }
+                                let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        Some(hwnd),
+                                        WM_APP_DRAIN_CMDS,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                }
+                            });
+                    }
+                }
+            }
+            return true;
+        }
+
+        // Details pane scrollbar
+        if m.layout.details_pane.width > 0.0 && m.layout.details_pane.contains(x_dip, y_dip) {
+            return m.details_pane.on_mouse_down(x_dip, y_dip);
+        }
+
+        // Workspace
+        if m.layout.viewport.contains(x_dip, y_dip) {
+            if WindowModel::is_home_or_this_pc(&m.active_tab().location) {
+                let changed = m.home_view.on_mouse_down(x_dip, y_dip);
+                if click_count >= 2 {
+                    if let Some(HomeViewHit::Card(id)) = m.home_view.hit_test(x_dip, y_dip) {
+                        if let Some(target) = m.home_view.card_location(id) {
+                            m.navigate_active_to(target);
+                            return true;
+                        }
+                    }
+                }
+                if changed {
+                    m.sync_ui_from_active_tab();
+                }
+                return true;
+            }
+
+            let item_count = m.active_tab().view_indices.len();
+            match m.viewport.hit_test(x_dip, y_dip, item_count) {
+                Some(ViewportHit::Scrollbar) => {
+                    let body = m.viewport.body_rect();
+                    let content_h = m.viewport.content_height(item_count);
+                    let cur_scroll = m.viewport.scroll_offset;
+                    if let Some(next_s) = m.viewport.scrollbar.on_mouse_down(
+                        body,
+                        x_dip,
+                        y_dip,
+                        content_h,
+                        body.height,
+                        cur_scroll,
+                    ) {
+                        m.viewport.scroll_offset = next_s;
+                        m.trigger_visible_thumbnails_if_needed();
+                    }
+                    return true;
+                }
+                Some(ViewportHit::ColumnDivider(col_idx)) => {
+                    m.viewport.begin_column_resize(col_idx, x_dip);
+                    return true;
+                }
+                Some(ViewportHit::ColumnHeader(col_idx)) => {
+                    let col = m.viewport.column_for_index(col_idx);
+                    m.set_sort(col, None);
+                    return true;
+                }
+                Some(ViewportHit::Item(view_idx)) => {
+                    if click_count >= 2 {
+                        m.pending_item_drag = None;
+                        let idx = m.tab_bar.active_idx;
+                        let ModelParts {
+                            tab_bar, viewport, ..
+                        } = split_model(&mut m);
+                        viewport.click_item(view_idx, false, false, &mut tab_bar.tabs[idx].selection);
+                        m.activate_selected_item();
+                        return true;
+                    }
+                    let already_selected = m.active_tab().selection.contains(&view_idx);
+                    let multi = m.active_tab().selection.len() > 1;
+                    let is_fs = matches!(m.active_tab().location, Location::Path(_));
+                    if already_selected && !ctrl && !shift && multi && is_fs {
+                        // Defer collapsing multi-selection until mouse-up in case user drags.
+                        m.pending_item_drag = Some(PendingItemDrag {
+                            view_idx,
+                            start_x_dip: x_dip,
+                            start_y_dip: y_dip,
+                            collapse_on_up: true,
+                            started: false,
+                        });
+                    } else {
+                        let idx = m.tab_bar.active_idx;
+                        let ModelParts {
+                            tab_bar, viewport, ..
+                        } = split_model(&mut m);
+                        viewport.click_item(view_idx, ctrl, shift, &mut tab_bar.tabs[idx].selection);
+                        m.sync_ui_from_active_tab();
+                        if is_fs {
+                            m.pending_item_drag = Some(PendingItemDrag {
+                                view_idx,
+                                start_x_dip: x_dip,
+                                start_y_dip: y_dip,
+                                collapse_on_up: false,
+                                started: false,
+                            });
+                        }
+                    }
+                    return true;
+                }
+                Some(ViewportHit::Background) => {
+                    if !ctrl {
+                        m.active_tab_mut().selection.clear();
+                    }
+                    let idx = m.tab_bar.active_idx;
+                    let ModelParts {
+                        tab_bar, viewport, ..
+                    } = split_model(&mut m);
+                    viewport.begin_marquee(x_dip, y_dip, ctrl, &tab_bar.tabs[idx].selection);
+                    m.sync_ui_from_active_tab();
+                    return true;
+                }
+                None => {}
+            }
+        }
+
+        false
+    }
+
+    fn on_mouse_up(&mut self, button: MouseButton, x_dip: f32, y_dip: f32, _modifiers: u32) -> bool {
+        let Ok(mut m) = self.model.try_borrow_mut() else {
+            return false;
+        };
+        let mut dirty = false;
+
+        m.tab_bar.pressed = None;
+        m.nav_bar.pressed = None;
+        m.command_bar.pressed = None;
+        m.status_bar.pressed = None;
+
+        if button == MouseButton::Left {
+            if m.dragging_nav_splitter || m.dragging_details_splitter {
+                m.dragging_nav_splitter = false;
+                m.dragging_details_splitter = false;
+                let (nw, dw, sd) = (m.nav_width_dip, m.details_width_dip, m.show_details_pane);
+                {
+                    let mut s = m.shared.borrow_mut();
+                    s.config.nav_pane_width_dip = nw;
+                    s.config.details_pane_width_dip = dw;
+                }
+                m.shared.borrow().push_cmd(
+                    ControllerCmd::SyncPaneWidths {
+                        hwnd: m.hwnd,
+                        nav_width_dip: nw,
+                        details_width_dip: dw,
+                        show_details_pane: sd,
+                    },
+                    Some(m.hwnd),
+                );
+                m.shared
+                    .borrow()
+                    .push_cmd(ControllerCmd::SaveConfig, Some(m.hwnd));
+                return true;
+            }
+
+            // If user dropped a tab drag inside another window's tab strip, merge!
+            if m.dragging_tab {
+                m.dragging_tab = false;
+                let active_idx = m.tab_bar.active_idx;
+                let screen_pt = get_cursor_screen_pt();
+                if !m.layout.tab_strip.contains(x_dip, y_dip) && m.tab_bar.tabs.len() > 1 {
+                    m.shared.borrow().push_cmd(
+                        ControllerCmd::FinishTabDrag {
+                            source_hwnd: m.hwnd,
+                            tab_idx: active_idx,
+                            screen_pt,
+                        },
+                        Some(m.hwnd),
+                    );
+                }
+                m.tab_bar.end_drag();
+            }
+
+            if m.viewport.end_column_resize() {
+                dirty = true;
+            }
+            if m.viewport.end_marquee() {
+                dirty = true;
+            }
+            if m.viewport.scrollbar.on_mouse_up() {
+                dirty = true;
+            }
+            if m.nav_pane.on_mouse_up() {
+                dirty = true;
+            }
+            if m.home_view.on_mouse_up() {
+                dirty = true;
+            }
+            if m.details_pane.on_mouse_up() {
+                dirty = true;
+            }
+            if let Some(pending) = m.pending_item_drag.take() {
+                if pending.collapse_on_up && !pending.started {
+                    let idx = m.tab_bar.active_idx;
+                    let ModelParts {
+                        tab_bar, viewport, ..
+                    } = split_model(&mut m);
+                    viewport.click_item(pending.view_idx, false, false, &mut tab_bar.tabs[idx].selection);
+                    m.sync_ui_from_active_tab();
+                    dirty = true;
+                }
+            }
+        }
+
+        dirty
+    }
+
+    fn on_mouse_wheel(
+        &mut self,
+        delta_y: f32,
+        _delta_x: f32,
+        x_dip: f32,
+        y_dip: f32,
+        modifiers: u32,
+    ) -> bool {
+        let Ok(mut m) = self.model.try_borrow_mut() else {
+            return false;
+        };
+        let ctrl = (modifiers & 0x0008) != 0 || is_key_down(VK_CONTROL.0);
+
+        if ctrl && m.layout.viewport.contains(x_dip, y_dip) {
+            let modes = [
+                ViewMode::Details,
+                ViewMode::List,
+                ViewMode::SmallIcons,
+                ViewMode::Tiles,
+                ViewMode::MediumIcons,
+                ViewMode::LargeIcons,
+                ViewMode::ExtraLargeIcons,
+            ];
+            let cur = m.active_tab().view_mode;
+            if let Some(pos) = modes.iter().position(|&v| v == cur) {
+                let next = if delta_y > 0.0 {
+                    modes[(pos + 1).min(modes.len() - 1)]
+                } else {
+                    modes[pos.saturating_sub(1)]
+                };
+                if next != cur {
+                    m.set_view_mode(next);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        if m.layout.nav_pane.contains(x_dip, y_dip) {
+            return m.nav_pane.on_mouse_wheel(delta_y);
+        }
+        if m.layout.details_pane.width > 0.0 && m.layout.details_pane.contains(x_dip, y_dip) {
+            return m.details_pane.on_mouse_wheel(delta_y);
+        }
+        if m.layout.viewport.contains(x_dip, y_dip) {
+            if WindowModel::is_home_or_this_pc(&m.active_tab().location) {
+                return m.home_view.on_mouse_wheel(delta_y);
+            }
+            let item_count = m.active_tab().view_indices.len();
+            if m.viewport.on_mouse_wheel(delta_y, item_count) {
+                m.trigger_visible_thumbnails_if_needed();
+                return true;
+            }
+        }
+        false
+    }
+
+    fn on_key_down(&mut self, vk: u16, _lparam: LPARAM) -> bool {
+        let Ok(mut m) = self.model.try_borrow_mut() else {
+            return false;
+        };
+        let ctrl = is_key_down(VK_CONTROL.0);
+        let shift = is_key_down(VK_SHIFT.0);
+        let alt = is_key_down(VK_MENU.0);
+
+        // Global shortcuts
+        if ctrl && !alt {
+            match vk {
+                x if x == b'T' as u16 => {
+                    m.add_and_activate_tab(Location::Home);
+                    return true;
+                }
+                x if x == b'W' as u16 => {
+                    let idx = m.tab_bar.active_idx;
+                    m.close_tab_or_window(idx);
+                    return true;
+                }
+                x if x == VK_TAB.0 => {
+                    m.cycle_tab(shift);
+                    return true;
+                }
+                x if x == b'L' as u16 => {
+                    m.open_address_edit();
+                    return true;
+                }
+                x if x == b'F' as u16 || x == b'E' as u16 => {
+                    m.open_search_edit();
+                    return true;
+                }
+                x if x == b'N' as u16 && shift => {
+                    if let Location::Path(parent) = m.active_tab().location.clone() {
+                        let tab_id = m.active_extra().tab_id;
+                        m.shared.borrow().push_cmd(
+                            ControllerCmd::ExecuteFileOp(FileOpCmd::NewFolder {
+                                hwnd: m.hwnd,
+                                tab_id,
+                                parent,
+                            }),
+                            Some(m.hwnd),
+                        );
+                    }
+                    return true;
+                }
+                x if x == b'X' as u16 => {
+                    m.trigger_command_action(CommandId::Cut);
+                    return true;
+                }
+                x if x == b'C' as u16 => {
+                    m.trigger_command_action(CommandId::Copy);
+                    return true;
+                }
+                x if x == b'V' as u16 => {
+                    m.trigger_command_action(CommandId::Paste);
+                    return true;
+                }
+                x if x == b'A' as u16
+                    && !WindowModel::is_home_or_this_pc(&m.active_tab().location) =>
+                {
+                    let idx = m.tab_bar.active_idx;
+                    let item_count = m.tab_bar.tabs[idx].view_indices.len();
+                    let ModelParts {
+                        tab_bar, viewport, ..
+                    } = split_model(&mut m);
+                    viewport.select_all(item_count, &mut tab_bar.tabs[idx].selection);
+                    m.sync_ui_from_active_tab();
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        if alt && !ctrl {
+            match vk {
+                x if x == b'D' as u16 => {
+                    m.open_address_edit();
+                    return true;
+                }
+                x if x == VK_LEFT.0 => {
+                    m.go_back();
+                    return true;
+                }
+                x if x == VK_RIGHT.0 => {
+                    m.go_forward();
+                    return true;
+                }
+                x if x == VK_UP.0 => {
+                    m.go_up();
+                    return true;
+                }
+                x if x == b'P' as u16 && shift => {
+                    m.toggle_details_pane();
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        if !ctrl && !alt {
+            match vk {
+                x if x == VK_F2.0 => {
+                    m.open_rename_edit();
+                    return true;
+                }
+                x if x == VK_F5.0 => {
+                    m.refresh_active_tab();
+                    return true;
+                }
+                x if x == VK_DELETE.0 => {
+                    m.trigger_delete(shift);
+                    return true;
+                }
+                x if x == VK_RETURN.0 => {
+                    m.activate_selected_item();
+                    return true;
+                }
+                x if x == VK_BACK.0 => {
+                    m.go_up();
+                    return true;
+                }
+                x if x == VK_ESCAPE.0 => {
+                    if let Some(p) = m.active_popup.take() {
+                        p.close();
+                        return true;
+                    }
+                    if m.active_tab().search_active {
+                        m.start_search(String::new());
+                        return true;
+                    }
+                    if !m.active_tab().selection.is_empty() {
+                        m.active_tab_mut().selection.clear();
+                        m.sync_ui_from_active_tab();
+                        return true;
+                    }
+                }
+                x if x == VK_APPS.0 || (x == VK_F10.0 && shift) => {
+                    let loc = m.active_tab().location.clone();
+                    if let Location::Path(dir) = loc {
+                        let paths = m.selected_filesystem_paths();
+                        let target_paths = if paths.is_empty() { vec![dir] } else { paths };
+                        let pt = m
+                            .viewport
+                            .focused_idx
+                            .map(|fi| {
+                                let r = m.viewport.item_rect(fi);
+                                client_dip_to_screen_pt(m.hwnd, r.x + 24.0, r.bottom(), m.dpi)
+                            })
+                            .unwrap_or_else(|| {
+                                client_dip_to_screen_pt(
+                                    m.hwnd,
+                                    m.layout.viewport.x + 40.0,
+                                    m.layout.viewport.y + 40.0,
+                                    m.dpi,
+                                )
+                            });
+                        m.shared.borrow().push_cmd(
+                            ControllerCmd::OpenShellContextMenu {
+                                hwnd: m.hwnd,
+                                paths: target_paths,
+                                screen_pt: pt,
+                            },
+                            Some(m.hwnd),
+                        );
+                        return true;
+                    }
+                }
+                y if (y == VK_UP.0
+                    || y == VK_DOWN.0
+                    || y == VK_LEFT.0
+                    || y == VK_RIGHT.0
+                    || y == VK_HOME.0
+                    || y == VK_END.0
+                    || y == VK_PRIOR.0
+                    || y == VK_NEXT.0)
+                    && !WindowModel::is_home_or_this_pc(&m.active_tab().location) =>
+                {
+                    let idx = m.tab_bar.active_idx;
+                    let item_count = m.tab_bar.tabs[idx].view_indices.len();
+                    let moved = {
+                        let ModelParts {
+                            tab_bar, viewport, ..
+                        } = split_model(&mut m);
+                        viewport.navigate_key(
+                            vk,
+                            shift,
+                            ctrl,
+                            item_count,
+                            &mut tab_bar.tabs[idx].selection,
+                        )
+                    };
+                    if moved {
+                        m.trigger_visible_thumbnails_if_needed();
+                        m.sync_ui_from_active_tab();
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        false
+    }
+
+    fn on_char(&mut self, ch: char) -> bool {
+        let Ok(mut m) = self.model.try_borrow_mut() else {
+            return false;
+        };
+        if m.inline_edit.is_open()
+            || is_key_down(VK_CONTROL.0)
+            || is_key_down(VK_MENU.0)
+            || ch.is_control()
+        {
+            return false;
+        }
+        if WindowModel::is_home_or_this_pc(&m.active_tab().location) {
+            return false;
+        }
+        if m.typeahead_last_at.elapsed() > Duration::from_millis(700) {
+            m.typeahead_buf.clear();
+        }
+        m.typeahead_last_at = Instant::now();
+        m.typeahead_buf.push(ch);
+
+        let start_after = m.viewport.focused_idx.unwrap_or(usize::MAX);
+        let query = m.typeahead_buf.clone();
+        let tab = m.active_tab();
+        let found = find_typeahead_index(&tab.snapshot, &tab.view_indices, &query, start_after);
+        if let Some(target_idx) = found {
+            let idx = m.tab_bar.active_idx;
+            let count = m.tab_bar.tabs[idx].view_indices.len();
+            let ModelParts {
+                tab_bar, viewport, ..
+            } = split_model(&mut m);
+            viewport.click_item(target_idx, false, false, &mut tab_bar.tabs[idx].selection);
+            viewport.ensure_visible(target_idx, count);
+            m.trigger_visible_thumbnails_if_needed();
+            m.sync_ui_from_active_tab();
+            return true;
+        }
+        false
+    }
+
+    fn on_app_message(
+        &mut self,
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<LRESULT> {
+        let Ok(mut m) = self.model.try_borrow_mut() else {
+            return None;
+        };
+        if let Some(res) = m.inline_edit.handle_parent_message(msg, wparam, lparam) {
+            return Some(res);
+        }
+
+        match msg {
+            WM_INLINE_EDIT_EVENT => {
+                m.handle_inline_edit_events();
+                Some(LRESULT(0))
+            }
+            WM_APP_THUMB_READY => {
+                m.invalidate();
+                Some(LRESULT(0))
+            }
+            WM_APP_DIR_CHANGED => {
+                let token = wparam.0 as u64;
+                if let Some(tab_idx) = m.tab_extras.iter().position(|e| e.watch_token == token) {
+                    if let Location::Path(path) = m.tab_bar.tabs[tab_idx].location.clone() {
+                        if !path.is_dir() {
+                            let fallback = resolve_fallback_location(&path);
+                            m.tab_bar.tabs[tab_idx].navigate_to(fallback);
+                            m.apply_folder_prefs_for_location(tab_idx);
+                            let strip = m.layout.tab_strip;
+                            m.tab_bar.compute_layout(strip);
+                            m.start_load_for_tab(tab_idx, false);
+                            m.invalidate();
+                        } else if !m.tab_bar.tabs[tab_idx].search_active {
+                            m.start_load_for_tab(tab_idx, true);
+                        }
+                    }
+                }
+                Some(LRESULT(0))
+            }
+            WM_ACTIVATE => {
+                let active = (wparam.0 & 0xFFFF) as u32 != 0;
+                m.window_focused = active;
+                if active {
+                    m.shared
+                        .borrow()
+                        .active_hwnd
+                        .store(hwnd_key(hwnd), Ordering::Release);
+                }
+                m.invalidate();
+                None
+            }
+            WM_SETCURSOR => {
+                let hit = (lparam.0 & 0xFFFF) as u32;
+                if hit == HTCLIENT && m.hover_cursor_resize {
+                    if let Ok(cur) = unsafe { LoadWinCursorW(None, IDC_SIZEWE) } {
+                        unsafe {
+                            let _ = SetCursor(Some(cur));
+                        }
+                        return Some(LRESULT(1));
+                    }
+                }
+                None
+            }
+            WM_DEVICECHANGE_MSG => {
+                if wparam.0 == DBT_DEVICEARRIVAL || wparam.0 == DBT_DEVICEREMOVECOMPLETE {
+                    m.shared
+                        .borrow()
+                        .push_cmd(ControllerCmd::RefreshDrives, Some(hwnd));
+                }
+                None
+            }
+            WM_APP_DRAIN_CMDS => Some(LRESULT(0)),
+            WM_COMMAND | WM_CTLCOLOREDIT => None,
+            _ => None,
+        }
+    }
+
+    fn on_destroy(&mut self, hwnd: HWND) {
+        if let Ok(mut m) = self.model.try_borrow_mut() {
+            m.close_inline_edit();
+            if let Some(p) = m.active_popup.take() {
+                p.close();
+            }
+            for tab in &mut m.tab_bar.tabs {
+                tab.cancel_background_work();
+            }
+            let _ = revoke_drop_target(hwnd);
+            m.shared
+                .borrow()
+                .push_cmd(ControllerCmd::CloseWindow(hwnd), None);
+        }
+    }
+}
+
+struct ModelParts<'a> {
+    tab_bar: &'a mut TabBarState,
+    viewport: &'a mut ViewportState,
+    details_pane: &'a mut DetailsPaneState,
+    status_bar: &'a mut StatusBarState,
+    inline_edit: &'a mut InlineEditOverlay,
+}
+
+fn split_model(m: &mut WindowModel) -> ModelParts<'_> {
+    ModelParts {
+        tab_bar: &mut m.tab_bar,
+        viewport: &mut m.viewport,
+        details_pane: &mut m.details_pane,
+        status_bar: &mut m.status_bar,
+        inline_edit: &mut m.inline_edit,
+    }
+}
+
+struct ManagedWindow {
+    host: ExplorerWindowHost,
+    model: Rc<RefCell<WindowModel>>,
+    menu_host: Rc<ContextMenuHost>,
+}
+
+pub struct AppController {
+    shared: Rc<RefCell<SharedAppContext>>,
+    windows: HashMap<usize, ManagedWindow>,
+    post_quit_on_last_close: bool,
+}
+
+impl AppController {
+    pub fn new(post_quit_on_last_close: bool) -> Result<Self, String> {
+        let graphics = Rc::new(SharedGraphics::new()?);
+        let icon_cache = Arc::new(IconAndThumbCache::new());
+        let config = AppConfig::load_default_or_init();
+        let known_folders = discover_known_folders();
+        let mailbox = Arc::new(Mutex::new(AsyncMailbox::default()));
+        let active_hwnd = Arc::new(AtomicUsize::new(0));
+
+        let shared = Rc::new(RefCell::new(SharedAppContext {
+            graphics,
+            icon_cache,
+            config,
+            known_folders,
+            drives: Vec::new(),
+            next_tab_id: 1,
+            next_watch_token: 1,
+            pending_cmds: Rc::new(RefCell::new(VecDeque::new())),
+            mailbox,
+            active_hwnd,
+        }));
+
+        let controller = Self {
+            shared,
+            windows: HashMap::new(),
+            post_quit_on_last_close,
+        };
+        controller.spawn_drives_refresh();
+        Ok(controller)
+    }
+
+    pub fn window_count(&self) -> usize {
+        self.windows.len()
+    }
+
+    pub fn open_window(
+        &mut self,
+        initial_location: Location,
+        visible: bool,
+        pos_px: Option<(i32, i32)>,
+    ) -> Result<HWND, String> {
+        let tab_id = self.shared.borrow_mut().alloc_tab_id();
+        let tab = TabState::new(initial_location.clone());
+        let extra = TabExtra::new(tab_id);
+        self.open_window_with_tab(tab, extra, visible, pos_px)
+    }
+
+    fn open_window_with_tab(
+        &mut self,
+        mut tab: TabState,
+        extra: TabExtra,
+        visible: bool,
+        pos_px: Option<(i32, i32)>,
+    ) -> Result<HWND, String> {
+        let (graphics, nav_w, details_w, show_details, title) = {
+            let s = self.shared.borrow();
+            (
+                Rc::clone(&s.graphics),
+                s.config.nav_pane_width_dip,
+                s.config.details_pane_width_dip,
+                s.config.show_details_pane,
+                format!("{} - File Explorer", tab.title()),
+            )
+        };
+        let loc_k = location_key(&tab.location);
+        let prefs = self.shared.borrow().config.view_for(&loc_k);
+        if tab.snapshot.is_empty() && matches!(tab.location, Location::Home | Location::ThisPc) {
+            tab.view_mode = prefs.view_mode;
+            tab.sort_col = prefs.sort_col;
+            tab.sort_order = prefs.sort_order;
+        }
+
+        let cfg = WindowConfig {
+            title,
+            width_dip: 1280.0,
+            height_dip: 800.0,
+            nav_width_dip: nav_w,
+            details_width_dip: details_w,
+            show_details_pane: show_details,
+            visible,
+        };
+
+        let host = ExplorerWindowHost::create(
+            graphics,
+            cfg,
+            Box::new(rust_explorer::ui::window::NoopWindowHandler),
+        )?;
+        let hwnd = host.hwnd();
+        if let Some((px, py)) = pos_px {
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    px,
+                    py,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+
+        let menu_host = Rc::new(ContextMenuHost::new());
+        host.set_context_menu_host(Rc::clone(&menu_host));
+
+        let model = Rc::new(RefCell::new(WindowModel::new(
+            hwnd,
+            Rc::clone(&self.shared),
+            tab,
+            extra,
+            host.layout(),
+            host.dpi(),
+            host.theme(),
+        )));
+
+        host.set_handler(Box::new(ExplorerWindowHandler {
+            model: Rc::clone(&model),
+        }));
+
+        // Register OLE IDropTarget for external/internal file drops
+        let mailbox_drop = Arc::clone(&self.shared.borrow().mailbox);
+        let hwnd_raw = hwnd_key(hwnd);
+        let _ = register_drop_target(
+            hwnd,
+            Box::new(move |paths, _screen_pt, effect| {
+                if let Ok(mut mb) = mailbox_drop.lock() {
+                    mb.drops.push_back(DropFilesEvent {
+                        hwnd_raw,
+                        paths,
+                        effect,
+                    });
+                }
+                let target_hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+                unsafe {
+                    let _ = PostMessageW(Some(target_hwnd), WM_APP_DRAIN_CMDS, WPARAM(0), LPARAM(0));
+                }
+            }),
+        );
+
+        self.shared
+            .borrow()
+            .active_hwnd
+            .store(hwnd_raw, Ordering::Release);
+
+        {
+            let mut m = model.borrow_mut();
+            let needs_load = m.active_tab().snapshot.is_empty()
+                || matches!(m.active_tab().location, Location::Home | Location::ThisPc);
+            if needs_load {
+                m.start_load_for_tab(0, false);
+            } else if let Location::Path(p) = m.active_tab().location.clone() {
+                m.start_watcher_for_tab(0, &p);
+                m.sync_ui_from_active_tab();
+            } else {
+                m.sync_ui_from_active_tab();
+            }
+        }
+        host.invalidate();
+
+        self.windows.insert(
+            hwnd_raw,
+            ManagedWindow {
+                host,
+                model,
+                menu_host,
+            },
+        );
+        Ok(hwnd)
+    }
+
+    fn spawn_drives_refresh(&self) {
+        let mailbox = Arc::clone(&self.shared.borrow().mailbox);
+        let active_hwnd = Arc::clone(&self.shared.borrow().active_hwnd);
+        let _ = std::thread::Builder::new()
+            .name("drives-enum".to_string())
+            .spawn(move || {
+                let drives = enumerate_drives();
+                if let Ok(mut mb) = mailbox.lock() {
+                    mb.drives.push_back(drives);
+                }
+                let raw = active_hwnd.load(Ordering::Acquire);
+                if raw != 0 {
+                    let hwnd = HWND(raw as *mut std::ffi::c_void);
+                    unsafe {
+                        let _ = PostMessageW(Some(hwnd), WM_APP_DRAIN_CMDS, WPARAM(0), LPARAM(0));
+                    }
+                }
+            });
+    }
+
+    fn find_window_tab_strip_at(&self, screen_pt: POINT, exclude: HWND) -> Option<HWND> {
+        for (&raw, win) in &self.windows {
+            if raw == hwnd_key(exclude) {
+                continue;
+            }
+            let mut wr = RECT::default();
+            if unsafe { GetWindowRect(win.host.hwnd(), &mut wr) }.is_err() {
+                continue;
+            }
+            if screen_pt.x < wr.left
+                || screen_pt.x > wr.right
+                || screen_pt.y < wr.top
+                || screen_pt.y > wr.bottom
+            {
+                continue;
+            }
+            let mut pt = screen_pt;
+            if !unsafe { ScreenToClient(win.host.hwnd(), &mut pt) }.as_bool() {
+                continue;
+            }
+            let scale = 96.0 / win.host.dpi().max(96) as f32;
+            let x_dip = pt.x as f32 * scale;
+            let y_dip = pt.y as f32 * scale;
+            if win.host.layout().tab_strip.contains(x_dip, y_dip) {
+                return Some(win.host.hwnd());
+            }
+        }
+        None
+    }
+
+    pub fn tear_off_tab(
+        &mut self,
+        source_hwnd: HWND,
+        tab_idx: usize,
+        screen_pt: POINT,
+    ) -> Result<HWND, String> {
+        if let Some(target_hwnd) = self.find_window_tab_strip_at(screen_pt, source_hwnd) {
+            if self.merge_tab(source_hwnd, tab_idx, target_hwnd) {
+                return Ok(target_hwnd);
+            }
+        }
+
+        let (mut tab, extra, visible) = {
+            let Some(src) = self.windows.get(&hwnd_key(source_hwnd)) else {
+                return Err("Source window not found".to_string());
+            };
+            let mut m = src.model.borrow_mut();
+            if m.tab_bar.tabs.len() <= 1 || tab_idx >= m.tab_bar.tabs.len() {
+                return Ok(source_hwnd);
+            }
+            m.save_active_scroll();
+            m.close_inline_edit();
+            let mut removed_tab = m.tab_bar.tabs.remove(tab_idx);
+            removed_tab.watcher = None;
+            let removed_extra = m.tab_extras.remove(tab_idx);
+            if m.tab_bar.active_idx >= m.tab_bar.tabs.len() {
+                m.tab_bar.active_idx = m.tab_bar.tabs.len() - 1;
+            } else if tab_idx < m.tab_bar.active_idx {
+                m.tab_bar.active_idx -= 1;
+            }
+            let strip = m.layout.tab_strip;
+            m.tab_bar.end_drag();
+            m.dragging_tab = false;
+            m.tab_bar.compute_layout(strip);
+            m.sync_ui_from_active_tab();
+            m.invalidate();
+            let vis = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(source_hwnd).as_bool()
+            };
+            (removed_tab, removed_extra, vis)
+        };
+        tab.watcher = None;
+
+        self.open_window_with_tab(
+            tab,
+            extra,
+            visible,
+            Some(((screen_pt.x - 100).max(0), (screen_pt.y - 20).max(0))),
+        )
+    }
+
+    pub fn merge_tab(&mut self, source_hwnd: HWND, tab_idx: usize, target_hwnd: HWND) -> bool {
+        if source_hwnd == target_hwnd {
+            return false;
+        }
+        if !self.windows.contains_key(&hwnd_key(source_hwnd))
+            || !self.windows.contains_key(&hwnd_key(target_hwnd))
+        {
+            return false;
+        }
+
+        let (mut removed_tab, removed_extra, should_close_source) = {
+            let src = &self.windows[&hwnd_key(source_hwnd)];
+            let mut m = src.model.borrow_mut();
+            if tab_idx >= m.tab_bar.tabs.len() {
+                return false;
+            }
+            m.save_active_scroll();
+            m.close_inline_edit();
+            let mut t = m.tab_bar.tabs.remove(tab_idx);
+            t.watcher = None;
+            let e = m.tab_extras.remove(tab_idx);
+            let empty = m.tab_bar.tabs.is_empty();
+            if !empty {
+                if m.tab_bar.active_idx >= m.tab_bar.tabs.len() {
+                    m.tab_bar.active_idx = m.tab_bar.tabs.len() - 1;
+                } else if tab_idx < m.tab_bar.active_idx {
+                    m.tab_bar.active_idx -= 1;
+                }
+                let strip = m.layout.tab_strip;
+                m.tab_bar.end_drag();
+                m.dragging_tab = false;
+                m.tab_bar.compute_layout(strip);
+                m.sync_ui_from_active_tab();
+                m.invalidate();
+            }
+            (t, e, empty)
+        };
+        removed_tab.watcher = None;
+
+        if let Some(dst) = self.windows.get(&hwnd_key(target_hwnd)) {
+            let mut m = dst.model.borrow_mut();
+            m.save_active_scroll();
+            m.close_inline_edit();
+            m.tab_bar.tabs.push(removed_tab);
+            m.tab_extras.push(removed_extra);
+            let new_idx = m.tab_bar.tabs.len() - 1;
+            m.tab_bar.switch_tab(new_idx);
+            let strip = m.layout.tab_strip;
+            m.tab_bar.compute_layout(strip);
+            if let Location::Path(p) = m.tab_bar.tabs[new_idx].location.clone() {
+                m.start_watcher_for_tab(new_idx, &p);
+            }
+            m.sync_ui_from_active_tab();
+            m.invalidate();
+        }
+
+        if should_close_source {
+            self.remove_and_destroy_window(source_hwnd);
+        }
+        true
+    }
+
+    fn remove_and_destroy_window(&mut self, hwnd: HWND) {
+        self.windows.remove(&hwnd_key(hwnd));
+        if unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)).as_bool() } {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+        self.update_active_hwnd_after_removal();
+    }
+
+    fn remove_window_record(&mut self, hwnd: HWND) {
+        self.windows.remove(&hwnd_key(hwnd));
+        self.update_active_hwnd_after_removal();
+    }
+
+    fn update_active_hwnd_after_removal(&self) {
+        let next = self.windows.keys().next().copied().unwrap_or(0);
+        self.shared
+            .borrow()
+            .active_hwnd
+            .store(next, Ordering::Release);
+        if self.windows.is_empty() && self.post_quit_on_last_close {
+            unsafe { PostQuitMessage(0) };
+        }
+    }
+
+    fn find_window_and_tab(&mut self, tab_id: u64) -> Option<(Rc<RefCell<WindowModel>>, usize)> {
+        for win in self.windows.values() {
+            let m = win.model.borrow();
+            if let Some(idx) = m.find_tab_idx_by_id(tab_id) {
+                return Some((Rc::clone(&win.model), idx));
+            }
+        }
+        None
+    }
+
+    pub fn process_pending_commands(&mut self) {
+        self.drain_async_mailbox();
+
+        loop {
+            let cmd = {
+                let s = self.shared.borrow();
+                let mut q = s.pending_cmds.borrow_mut();
+                q.pop_front()
+            };
+            let Some(cmd) = cmd else {
+                break;
+            };
+            self.execute_command(cmd);
+            self.drain_async_mailbox();
+        }
+    }
+
+    fn drain_async_mailbox(&mut self) {
+        let (scans, subdirs, bc_subdirs, recycles, batches, drives_list, ipc_opens, drops) = {
+            let s = self.shared.borrow();
+            let Ok(mut mb) = s.mailbox.lock() else {
+                return;
+            };
+            (
+                mb.scans.drain(..).collect::<Vec<_>>(),
+                mb.subdirs.drain(..).collect::<Vec<_>>(),
+                mb.breadcrumb_subdirs.drain(..).collect::<Vec<_>>(),
+                mb.recycles.drain(..).collect::<Vec<_>>(),
+                mb.search_batches.drain(..).collect::<Vec<_>>(),
+                mb.drives.drain(..).collect::<Vec<_>>(),
+                mb.ipc_opens.drain(..).collect::<Vec<_>>(),
+                mb.drops.drain(..).collect::<Vec<_>>(),
+            )
+        };
+
+        for drives in drives_list {
+            self.shared.borrow_mut().drives = drives.clone();
+            let (kf, pinned) = {
+                let s = self.shared.borrow();
+                (s.known_folders.clone(), s.config.pinned_folders.clone())
+            };
+            for win in self.windows.values() {
+                let mut m = win.model.borrow_mut();
+                m.nav_pane.rebuild(&kf, &pinned, &drives);
+                if WindowModel::is_home_or_this_pc(&m.active_tab().location) {
+                    m.update_home_data();
+                    m.sync_ui_from_active_tab();
+                }
+                m.invalidate();
+            }
+        }
+
+        for sub in subdirs {
+            if let Some(win) = self.windows.get(&sub.hwnd_raw) {
+                let mut m = win.model.borrow_mut();
+                if let Ok(children) = sub.result {
+                    m.nav_pane.apply_subdirs(sub.node_id, &sub.path, children);
+                } else if let Some(node) = m.nav_pane.nodes.get_mut(sub.node_id) {
+                    node.loading = false;
+                }
+                m.invalidate();
+            }
+        }
+
+        for bc in bc_subdirs {
+            if let Ok(children) = bc.result {
+                let siblings: Vec<(String, Location, bool)> = children
+                    .into_iter()
+                    .map(|(name, p, _)| {
+                        let is_cur = bc.current_child.as_ref() == Some(&p);
+                        (name, Location::Path(p), is_cur)
+                    })
+                    .collect();
+                if !siblings.is_empty() {
+                    let items = FluentPopupMenu::build_sibling_menu(&siblings);
+                    self.open_popup_for_window(
+                        HWND(bc.hwnd_raw as *mut std::ffi::c_void),
+                        PopupKind::Sibling,
+                        bc.anchor_x_px,
+                        bc.anchor_y_px,
+                        items,
+                        None,
+                    );
+                }
+            }
+        }
+
+        for scan in scans {
+            if let Some((model_rc, tab_idx)) = self.find_window_and_tab(scan.tab_id) {
+                let mut m = model_rc.borrow_mut();
+                if m.tab_bar.tabs[tab_idx].generation != scan.generation {
+                    continue;
+                }
+                m.tab_extras[tab_idx].loading = false;
+                match scan.result {
+                    Ok(snap) => {
+                        m.tab_bar.tabs[tab_idx].snapshot = snap;
+                        m.rebuild_tab_view_indices(tab_idx);
+
+                        if let Some(names) = m.tab_extras[tab_idx].pending_select_names.take() {
+                            m.tab_bar.tabs[tab_idx].selection = restore_selection_by_names(
+                                &m.tab_bar.tabs[tab_idx].snapshot,
+                                &m.tab_bar.tabs[tab_idx].view_indices,
+                                &names,
+                            );
+                        } else {
+                            m.tab_bar.tabs[tab_idx].selection.clear();
+                        }
+                        if let Some(scroll) = m.tab_extras[tab_idx].pending_scroll.take() {
+                            m.tab_bar.tabs[tab_idx].scroll_offset = scroll;
+                        }
+
+                        if let Some((rename_tab_id, target_name)) = m.pending_rename_after_scan.take() {
+                            if rename_tab_id == scan.tab_id {
+                                let names = HashSet::from([target_name]);
+                                let sel = restore_selection_by_names(
+                                    &m.tab_bar.tabs[tab_idx].snapshot,
+                                    &m.tab_bar.tabs[tab_idx].view_indices,
+                                    &names,
+                                );
+                                if !sel.is_empty() {
+                                    m.tab_bar.tabs[tab_idx].selection = sel;
+                                    if tab_idx == m.tab_bar.active_idx {
+                                        m.sync_ui_from_active_tab();
+                                        m.open_rename_edit();
+                                    }
+                                }
+                            }
+                        }
+
+                        if tab_idx == m.tab_bar.active_idx {
+                            m.sync_ui_from_active_tab();
+                        }
+                    }
+                    Err(ScanError::NotFound) => {
+                        let fallback = resolve_fallback_location(&scan.path);
+                        m.tab_bar.tabs[tab_idx].navigate_to(fallback);
+                        m.apply_folder_prefs_for_location(tab_idx);
+                        let strip = m.layout.tab_strip;
+                        m.tab_bar.compute_layout(strip);
+                        m.start_load_for_tab(tab_idx, false);
+                    }
+                    Err(err) => {
+                        m.tab_bar.tabs[tab_idx].snapshot = DirSnapshot::new();
+                        m.tab_bar.tabs[tab_idx].view_indices.clear();
+                        m.tab_extras[tab_idx].status_error = Some(err.to_string());
+                        if tab_idx == m.tab_bar.active_idx {
+                            m.sync_ui_from_active_tab();
+                        }
+                    }
+                }
+                m.invalidate();
+            }
+        }
+
+        for rec in recycles {
+            if let Some((model_rc, tab_idx)) = self.find_window_and_tab(rec.tab_id) {
+                let mut m = model_rc.borrow_mut();
+                if m.tab_bar.tabs[tab_idx].generation != rec.generation {
+                    continue;
+                }
+                let mut snap = DirSnapshot::with_capacity(rec.items.len());
+                for it in &rec.items {
+                    let flags = if it.is_dir {
+                        EntryFlags::DIR
+                    } else {
+                        EntryFlags::NONE
+                    };
+                    snap.push_entry(
+                        &it.name,
+                        &it.original_location,
+                        it.size,
+                        it.date_deleted_ft,
+                        0,
+                        0,
+                        -1,
+                        flags,
+                    );
+                }
+                m.tab_extras[tab_idx].recycle_items = rec.items;
+                m.tab_extras[tab_idx].loading = false;
+                m.tab_bar.tabs[tab_idx].snapshot = snap;
+                m.rebuild_tab_view_indices(tab_idx);
+                m.tab_bar.tabs[tab_idx].selection.clear();
+                if tab_idx == m.tab_bar.active_idx {
+                    m.sync_ui_from_active_tab();
+                }
+                m.invalidate();
+            }
+        }
+
+        for batch in batches {
+            if let Some((model_rc, tab_idx)) = self.find_window_and_tab(batch.tab_id) {
+                let mut m = model_rc.borrow_mut();
+                if m.tab_bar.tabs[tab_idx].generation != batch.generation {
+                    continue;
+                }
+                if !batch.snapshot.is_empty() {
+                    let snap = &mut m.tab_bar.tabs[tab_idx].snapshot;
+                    for i in 0..batch.snapshot.len() {
+                        let e = batch.snapshot.entry(i);
+                        snap.push_entry(
+                            batch.snapshot.name_str(i),
+                            batch.snapshot.rel_path_str(i),
+                            e.size,
+                            e.modified_ft,
+                            e.created_ft,
+                            e.attributes,
+                            e.icon_index,
+                            e.flags,
+                        );
+                    }
+                    m.rebuild_tab_view_indices(tab_idx);
+                }
+                if batch.done {
+                    m.tab_extras[tab_idx].loading = false;
+                }
+                if tab_idx == m.tab_bar.active_idx {
+                    m.sync_ui_from_active_tab();
+                }
+                m.invalidate();
+            }
+        }
+
+        for opt_path in ipc_opens {
+            let loc = opt_path.map(Location::Path).unwrap_or(Location::Home);
+            let target_raw = self.shared.borrow().active_hwnd.load(Ordering::Acquire);
+            if let Some(win) = self.windows.get(&target_raw) {
+                {
+                    let mut m = win.model.borrow_mut();
+                    m.add_and_activate_tab(loc);
+                }
+                unsafe {
+                    let _ = SetForegroundWindow(win.host.hwnd());
+                }
+                win.host.show();
+            } else {
+                let _ = self.open_window(loc, true, None);
+            }
+        }
+
+        for drop in drops {
+            if let Some(win) = self.windows.get(&drop.hwnd_raw) {
+                let hwnd = win.host.hwnd();
+                let dest_dir = {
+                    let m = win.model.borrow();
+                    if let Location::Path(ref dir) = m.active_tab().location {
+                        Some(dir.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(dest) = dest_dir {
+                    let is_move = (drop.effect & DROPEFFECT_MOVE_BIT) != 0;
+                    let res = if is_move {
+                        op_move_items(hwnd, &drop.paths, &dest, false)
+                    } else {
+                        op_copy_items(hwnd, &drop.paths, &dest, false)
+                    };
+                    if res.is_ok() {
+                        let mut m = win.model.borrow_mut();
+                        m.refresh_active_tab();
+                    }
+                }
+            }
+        }
+    }
+
+    fn open_popup_for_window(
+        &mut self,
+        hwnd: HWND,
+        _kind: PopupKind,
+        anchor_x_px: i32,
+        anchor_y_px: i32,
+        items: Vec<rust_explorer::ui::controls::popup_menu::PopupMenuItem>,
+        open_cmd_btn: Option<CommandId>,
+    ) {
+        let Some(win) = self.windows.get(&hwnd_key(hwnd)) else {
+            return;
+        };
+        let (graphics, theme, dpi, shared_ctx) = {
+            let mut m = win.model.borrow_mut();
+            if let Some(prev) = m.active_popup.take() {
+                prev.close();
+            }
+            m.command_bar.open_menu = open_cmd_btn;
+            m.invalidate();
+            let gfx = Rc::clone(&m.shared.borrow().graphics);
+            let shared_clone = Rc::clone(&m.shared);
+            (gfx, m.theme, m.dpi, shared_clone)
+        };
+
+        let target_hwnd = hwnd;
+        if let Ok(popup) = FluentPopupMenu::show(
+            hwnd,
+            graphics,
+            theme,
+            dpi,
+            anchor_x_px,
+            anchor_y_px,
+            items,
+            Box::new(move |action| {
+                shared_ctx.borrow().push_cmd(
+                    ControllerCmd::PopupAction {
+                        hwnd: target_hwnd,
+                        action,
+                    },
+                    Some(target_hwnd),
+                );
+            }),
+        ) {
+            win.model.borrow_mut().active_popup = Some(popup);
+        }
+    }
+
+    fn execute_command(&mut self, cmd: ControllerCmd) {
+        match cmd {
+            ControllerCmd::OpenPopup {
+                hwnd,
+                kind,
+                anchor_x_px,
+                anchor_y_px,
+                items,
+                open_cmd_btn,
+            } => {
+                self.open_popup_for_window(hwnd, kind, anchor_x_px, anchor_y_px, items, open_cmd_btn);
+            }
+            ControllerCmd::PopupAction { hwnd, action } => {
+                let Some(win) = self.windows.get(&hwnd_key(hwnd)) else {
+                    return;
+                };
+                let mut m = win.model.borrow_mut();
+                m.command_bar.open_menu = None;
+                m.active_popup = None;
+                match action {
+                    PopupMenuAction::NewFolder => {
+                        if let Location::Path(parent) = m.active_tab().location.clone() {
+                            let tab_id = m.active_extra().tab_id;
+                            m.shared.borrow().push_cmd(
+                                ControllerCmd::ExecuteFileOp(FileOpCmd::NewFolder {
+                                    hwnd,
+                                    tab_id,
+                                    parent,
+                                }),
+                                Some(hwnd),
+                            );
+                        }
+                    }
+                    PopupMenuAction::NewTextDocument => {
+                        if let Location::Path(parent) = m.active_tab().location.clone() {
+                            let tab_id = m.active_extra().tab_id;
+                            m.shared.borrow().push_cmd(
+                                ControllerCmd::ExecuteFileOp(FileOpCmd::NewFile {
+                                    tab_id,
+                                    parent,
+                                }),
+                                Some(hwnd),
+                            );
+                        }
+                    }
+                    PopupMenuAction::SortColumn(col) => m.set_sort(col, None),
+                    PopupMenuAction::SortOrder(ord) => {
+                        let col = m.active_tab().sort_col;
+                        m.set_sort(col, Some(ord));
+                    }
+                    PopupMenuAction::ViewMode(vm) => m.set_view_mode(vm),
+                    PopupMenuAction::ToggleShowHidden => {
+                        {
+                            let mut s = m.shared.borrow_mut();
+                            s.config.show_hidden = !s.config.show_hidden;
+                        }
+                        let idx = m.tab_bar.active_idx;
+                        m.rebuild_tab_view_indices(idx);
+                        m.sync_ui_from_active_tab();
+                        m.shared
+                            .borrow()
+                            .push_cmd(ControllerCmd::SaveConfig, Some(hwnd));
+                    }
+                    PopupMenuAction::ToggleShowExtensions => {
+                        {
+                            let mut s = m.shared.borrow_mut();
+                            s.config.show_extensions = !s.config.show_extensions;
+                        }
+                        m.sync_ui_from_active_tab();
+                        m.shared
+                            .borrow()
+                            .push_cmd(ControllerCmd::SaveConfig, Some(hwnd));
+                    }
+                    PopupMenuAction::ToggleDetailsPane => m.toggle_details_pane(),
+                    PopupMenuAction::NavigateHistory(loc)
+                    | PopupMenuAction::NavigateSibling(loc) => m.navigate_active_to(loc),
+                    PopupMenuAction::SelectAll => {
+                        if !WindowModel::is_home_or_this_pc(&m.active_tab().location) {
+                            let idx = m.tab_bar.active_idx;
+                            let count = m.tab_bar.tabs[idx].view_indices.len();
+                            let ModelParts {
+                                tab_bar, viewport, ..
+                            } = split_model(&mut m);
+                            viewport.select_all(count, &mut tab_bar.tabs[idx].selection);
+                            m.sync_ui_from_active_tab();
+                        }
+                    }
+                    PopupMenuAction::Refresh => m.refresh_active_tab(),
+                    PopupMenuAction::Custom(code) => match code {
+                        1 => m.trigger_command_action(CommandId::Restore),
+                        2 => m.trigger_command_action(CommandId::EmptyRecycleBin),
+                        _ => {}
+                    },
+                }
+                m.invalidate();
+            }
+            ControllerCmd::OpenShellContextMenu {
+                hwnd,
+                paths,
+                screen_pt,
+            } => {
+                if let Some(win) = self.windows.get(&hwnd_key(hwnd)) {
+                    let menu_host = Rc::clone(&win.menu_host);
+                    let _ = menu_host.popup_for_paths(hwnd, &paths, screen_pt);
+                    win.model.borrow_mut().refresh_active_tab();
+                }
+            }
+            ControllerCmd::OpenRecycleContextMenu {
+                hwnd,
+                screen_pt,
+                has_selection,
+                item_count,
+            } => {
+                use rust_explorer::ui::controls::popup_menu::PopupMenuItem;
+                let items = vec![
+                    PopupMenuItem {
+                        id: 1,
+                        label: "Restore".to_string(),
+                        glyph: Some("\u{E777}"),
+                        shortcut: None,
+                        checked: false,
+                        enabled: has_selection,
+                        separator_before: false,
+                        action: PopupMenuAction::Custom(1),
+                    },
+                    PopupMenuItem {
+                        id: 2,
+                        label: "Empty Recycle Bin".to_string(),
+                        glyph: Some("\u{E74D}"),
+                        shortcut: None,
+                        checked: false,
+                        enabled: item_count > 0,
+                        separator_before: true,
+                        action: PopupMenuAction::Custom(2),
+                    },
+                ];
+                self.open_popup_for_window(
+                    hwnd,
+                    PopupKind::History,
+                    screen_pt.x,
+                    screen_pt.y,
+                    items,
+                    None,
+                );
+            }
+            ControllerCmd::StartDragDrop { hwnd, paths } => {
+                let _ = start_drag_drop(&paths);
+                if let Some(win) = self.windows.get(&hwnd_key(hwnd)) {
+                    win.model.borrow_mut().refresh_active_tab();
+                }
+            }
+            ControllerCmd::TearOffTab {
+                source_hwnd,
+                tab_idx,
+                screen_pt,
+            } => {
+                let _ = self.tear_off_tab(source_hwnd, tab_idx, screen_pt);
+            }
+            ControllerCmd::FinishTabDrag {
+                source_hwnd,
+                tab_idx,
+                screen_pt,
+            } => {
+                if let Some(target_hwnd) = self.find_window_tab_strip_at(screen_pt, source_hwnd) {
+                    let _ = self.merge_tab(source_hwnd, tab_idx, target_hwnd);
+                }
+            }
+            ControllerCmd::CloseWindow(hwnd) => {
+                if self.windows.contains_key(&hwnd_key(hwnd)) {
+                    self.remove_and_destroy_window(hwnd);
+                } else {
+                    self.remove_window_record(hwnd);
+                }
+            }
+            ControllerCmd::SyncPaneWidths {
+                hwnd,
+                nav_width_dip,
+                details_width_dip,
+                show_details_pane,
+            } => {
+                if let Some(win) = self.windows.get(&hwnd_key(hwnd)) {
+                    win.host
+                        .set_pane_widths(nav_width_dip, details_width_dip, show_details_pane);
+                }
+            }
+            ControllerCmd::SetWindowTitle { hwnd, title } => {
+                if let Some(win) = self.windows.get(&hwnd_key(hwnd)) {
+                    win.host.set_title(&title);
+                }
+            }
+            ControllerCmd::RefreshDrives => self.spawn_drives_refresh(),
+            ControllerCmd::SaveConfig => self.shared.borrow().save_config(),
+            ControllerCmd::ExecuteFileOp(op) => self.execute_file_op(op),
+        }
+    }
+
+    fn execute_file_op(&mut self, op: FileOpCmd) {
+        match op {
+            FileOpCmd::CopyToClipboard {
+                hwnd,
+                paths,
+                effect,
+            } => {
+                let _ = copy_paths_to_clipboard(&paths, effect);
+                if let Some(win) = self.windows.get(&hwnd_key(hwnd)) {
+                    win.model.borrow_mut().sync_ui_from_active_tab();
+                    win.host.invalidate();
+                }
+            }
+            FileOpCmd::Paste { hwnd, dest_dir } => {
+                if let Some((paths, effect)) = read_paths_from_clipboard() {
+                    let res = match effect {
+                        ClipboardEffect::Copy => op_copy_items(hwnd, &paths, &dest_dir, false),
+                        ClipboardEffect::Move => op_move_items(hwnd, &paths, &dest_dir, false),
+                    };
+                    if res.is_ok() {
+                        if let Some(win) = self.windows.get(&hwnd_key(hwnd)) {
+                            win.model.borrow_mut().refresh_active_tab();
+                        }
+                    }
+                }
+            }
+            FileOpCmd::Delete {
+                hwnd,
+                paths,
+                permanent,
+            } => {
+                if op_delete_items(hwnd, &paths, permanent, false).is_ok() {
+                    if let Some(win) = self.windows.get(&hwnd_key(hwnd)) {
+                        win.model.borrow_mut().refresh_active_tab();
+                    }
+                }
+            }
+            FileOpCmd::Rename {
+                hwnd,
+                tab_id,
+                item_path,
+                new_name,
+            } => {
+                if op_rename_item(hwnd, &item_path, &new_name, false).is_ok() {
+                    if let Some((model_rc, tab_idx)) = self.find_window_and_tab(tab_id) {
+                        let mut m = model_rc.borrow_mut();
+                        m.tab_bar.tabs[tab_idx].selection.clear();
+                        m.start_load_for_tab(tab_idx, false);
+                        m.tab_extras[tab_idx].pending_select_names =
+                            Some(HashSet::from([new_name]));
+                    }
+                }
+            }
+            FileOpCmd::NewFolder {
+                hwnd,
+                tab_id,
+                parent,
+            } => {
+                let name = generate_unique_name(&parent, "New folder", None);
+                if op_new_folder(hwnd, &parent, &name, false).is_ok() {
+                    if let Some((model_rc, tab_idx)) = self.find_window_and_tab(tab_id) {
+                        let mut m = model_rc.borrow_mut();
+                        m.pending_rename_after_scan = Some((tab_id, name));
+                        m.start_load_for_tab(tab_idx, false);
+                    }
+                }
+            }
+            FileOpCmd::NewFile { tab_id, parent } => {
+                let name = generate_unique_name(&parent, "New Text Document", Some("txt"));
+                if op_new_file(&parent, &name).is_ok() {
+                    if let Some((model_rc, tab_idx)) = self.find_window_and_tab(tab_id) {
+                        let mut m = model_rc.borrow_mut();
+                        m.pending_rename_after_scan = Some((tab_id, name));
+                        m.start_load_for_tab(tab_idx, false);
+                    }
+                }
+            }
+            FileOpCmd::RestoreRecycle {
+                hwnd,
+                tab_id,
+                items,
+            } => {
+                let refs: Vec<&RecycleItem> = items.iter().collect();
+                if restore_recycle_items(hwnd, &refs).is_ok() {
+                    if let Some((model_rc, tab_idx)) = self.find_window_and_tab(tab_id) {
+                        model_rc.borrow_mut().start_load_for_tab(tab_idx, false);
+                    }
+                }
+            }
+            FileOpCmd::EmptyRecycle { hwnd, tab_id } => {
+                if empty_recycle_bin(hwnd).is_ok() {
+                    if let Some((model_rc, tab_idx)) = self.find_window_and_tab(tab_id) {
+                        model_rc.borrow_mut().start_load_for_tab(tab_idx, false);
+                    }
+                }
+            }
+            FileOpCmd::OpenPath { hwnd, path, verb } => {
+                let _ = shell_open_path(hwnd, &path, verb.as_deref());
+            }
+            FileOpCmd::OpenNetwork(hwnd) => {
+                let _ = shell_open_network(hwnd);
+            }
+            FileOpCmd::RequestBreadcrumbSubdirs {
+                hwnd,
+                parent_path,
+                current_child,
+                anchor_x_px,
+                anchor_y_px,
+            } => {
+                let mailbox = Arc::clone(&self.shared.borrow().mailbox);
+                let hwnd_raw = hwnd_key(hwnd);
+                let _ = std::thread::Builder::new()
+                    .name("breadcrumb-subdirs".to_string())
+                    .spawn(move || {
+                        let result = list_subdirs(&parent_path);
+                        if let Ok(mut mb) = mailbox.lock() {
+                            mb.breadcrumb_subdirs.push_back(BreadcrumbSubdirsCompletion {
+                                hwnd_raw,
+                                anchor_x_px,
+                                anchor_y_px,
+                                current_child,
+                                result,
+                            });
+                        }
+                        let target = HWND(hwnd_raw as *mut std::ffi::c_void);
+                        unsafe {
+                            let _ =
+                                PostMessageW(Some(target), WM_APP_DRAIN_CMDS, WPARAM(0), LPARAM(0));
+                        }
+                    });
+            }
+        }
+    }
+
+    fn start_ipc(&self) -> IpcServerHandle {
+        let mailbox = Arc::clone(&self.shared.borrow().mailbox);
+        let active_hwnd = Arc::clone(&self.shared.borrow().active_hwnd);
+        start_ipc_server_on(
+            DEFAULT_IPC_PIPE_NAME,
+            Box::new(move |incoming| {
+                if let Ok(mut mb) = mailbox.lock() {
+                    mb.ipc_opens.push_back(incoming);
+                }
+                let raw = active_hwnd.load(Ordering::Acquire);
+                if raw != 0 {
+                    let hwnd = HWND(raw as *mut std::ffi::c_void);
+                    unsafe {
+                        let _ = PostMessageW(Some(hwnd), WM_APP_DRAIN_CMDS, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }),
+        )
+    }
+}
+
+fn main() {
+    let startup_arg = std::env::args_os().nth(1);
+    let startup_path = parse_startup_path_arg(startup_arg.as_deref());
+    if try_send_ipc_open(startup_path.as_deref()) {
+        return;
+    }
+
+    let _ole = match OleGuard::init() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+
+    ExplorerWindowHost::enable_per_monitor_v2_dpi_awareness();
+
+    let mut controller = match AppController::new(true) {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+
+    let initial_location = match startup_path {
+        Some(p) if p.is_dir() => Location::Path(p),
+        Some(p) => resolve_fallback_location(&p),
+        None => Location::Home,
+    };
+
+    if controller.open_window(initial_location, true, None).is_err() {
+        return;
+    }
+
+    let _ipc = controller.start_ipc();
+    controller.process_pending_commands();
+
+    let mut msg = MSG::default();
+    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        controller.process_pending_commands();
+    }
+
+    controller.shared.borrow().save_config();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_explorer::core::snapshot::EntryFlags;
+
+    #[test]
+    fn test_address_input_and_startup_arg_parsing() {
+        assert_eq!(parse_address_input("  Home "), Some(Location::Home));
+        assert_eq!(parse_address_input("this pc"), Some(Location::ThisPc));
+        assert_eq!(
+            parse_address_input("Recycle Bin"),
+            Some(Location::RecycleBin)
+        );
+        assert_eq!(
+            parse_address_input(r#"  "C:\Windows\System32"  "#),
+            Some(Location::Path(PathBuf::from(r"C:\Windows\System32")))
+        );
+        assert_eq!(parse_address_input("   "), None);
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fpath = tmp.path().join("sample.txt");
+        std::fs::write(&fpath, b"hi").expect("write");
+        assert_eq!(
+            parse_startup_path_arg(Some(fpath.as_os_str())),
+            Some(tmp.path().to_path_buf())
+        );
+        assert_eq!(
+            parse_startup_path_arg(Some(tmp.path().as_os_str())),
+            Some(tmp.path().to_path_buf())
+        );
+        assert_eq!(parse_startup_path_arg(None), None);
+    }
+
+    #[test]
+    fn test_restore_selection_and_unique_names() {
+        let mut snap = DirSnapshot::new();
+        snap.push_entry("alpha.txt", "", 10, 1, 1, 0x20, -1, EntryFlags::ARCHIVE);
+        snap.push_entry("beta.txt", "", 10, 1, 1, 0x20, -1, EntryFlags::ARCHIVE);
+        snap.push_entry("gamma.txt", "", 10, 1, 1, 0x20, -1, EntryFlags::ARCHIVE);
+        let view = vec![2, 0, 1];
+        let names = HashSet::from(["alpha.txt".to_string(), "missing.txt".to_string()]);
+        let restored = restore_selection_by_names(&snap, &view, &names);
+        assert_eq!(restored, HashSet::from([1]));
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        assert_eq!(
+            generate_unique_name(tmp.path(), "New folder", None),
+            "New folder"
+        );
+        std::fs::create_dir(tmp.path().join("New folder")).unwrap();
+        assert_eq!(
+            generate_unique_name(tmp.path(), "New folder", None),
+            "New folder (2)"
+        );
+        std::fs::write(tmp.path().join("New Text Document.txt"), b"").unwrap();
+        assert_eq!(
+            generate_unique_name(tmp.path(), "New Text Document", Some("txt")),
+            "New Text Document (2).txt"
+        );
+    }
+
+    #[test]
+    fn test_app_controller_multi_window_tear_off_and_merge() {
+        let _ole = OleGuard::init().expect("OLE init");
+        let mut ctrl = AppController::new(false).expect("AppController::new");
+
+        let hwnd1 = ctrl
+            .open_window(Location::Home, false, None)
+            .expect("open window 1");
+        assert_eq!(ctrl.window_count(), 1);
+
+        {
+            let win1 = &ctrl.windows[&hwnd_key(hwnd1)];
+            win1.model.borrow_mut().add_and_activate_tab(Location::ThisPc);
+            assert_eq!(win1.model.borrow().tab_bar.tabs.len(), 2);
+        }
+
+        // Tear off tab 1 (ThisPc) into a second window
+        let hwnd2 = ctrl
+            .tear_off_tab(hwnd1, 1, POINT { x: 400, y: 200 })
+            .expect("tear off tab");
+        assert_ne!(hwnd1, hwnd2);
+        assert_eq!(ctrl.window_count(), 2);
+        assert_eq!(
+            ctrl.windows[&hwnd_key(hwnd1)].model.borrow().tab_bar.tabs.len(),
+            1
+        );
+        assert_eq!(
+            ctrl.windows[&hwnd_key(hwnd2)]
+                .model
+                .borrow()
+                .active_tab()
+                .location,
+            Location::ThisPc
+        );
+
+        // Merge window 2's sole tab back into window 1 -> closes window 2
+        assert!(ctrl.merge_tab(hwnd2, 0, hwnd1));
+        assert_eq!(ctrl.window_count(), 1);
+        assert_eq!(
+            ctrl.windows[&hwnd_key(hwnd1)].model.borrow().tab_bar.tabs.len(),
+            2
+        );
+
+        ctrl.remove_and_destroy_window(hwnd1);
+        assert_eq!(ctrl.window_count(), 0);
+    }
+}

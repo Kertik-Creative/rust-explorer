@@ -150,7 +150,7 @@ impl TabState {
     }
 }
 
-pub(crate) fn location_title(loc: &Location) -> String {
+pub fn location_title(loc: &Location) -> String {
     match loc {
         Location::Home => "Home".to_string(),
         Location::ThisPc => "This PC".to_string(),
