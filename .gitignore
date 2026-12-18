@@ -2,3 +2,7 @@ target/
 .worktrees/
 .superpowers/
 *.log
+
+# macOS SwiftPM & bundle artifacts
+macos/.build/
+macos/build/
