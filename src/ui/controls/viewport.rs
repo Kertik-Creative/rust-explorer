@@ -2,7 +2,9 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{FILETIME, HWND, SYSTEMTIME};
+use windows::Win32::Globalization::{GetDateFormatEx, GetTimeFormatEx, DATE_SHORTDATE, TIME_NOSECONDS};
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_EMERGENCY_BREAK,
@@ -60,7 +62,7 @@ pub enum ViewportHit {
     Background,
 }
 
-/// Formats a Win32 `FILETIME` (`u64` 100-ns intervals since 1601) in local time.
+/// Formats a Win32 `FILETIME` (`u64` 100-ns intervals since 1601) in the user's locale short date/time.
 pub fn format_filetime(ft_u64: u64) -> String {
     if ft_u64 == 0 {
         return String::new();
@@ -79,10 +81,51 @@ pub fn format_filetime(ft_u64: u64) -> String {
             return String::new();
         }
     }
+    let mut date_buf = [0u16; 64];
+    let mut time_buf = [0u16; 64];
+    let dlen = unsafe {
+        GetDateFormatEx(
+            PCWSTR::null(),
+            DATE_SHORTDATE,
+            Some(&st),
+            PCWSTR::null(),
+            Some(&mut date_buf),
+            PCWSTR::null(),
+        )
+    };
+    let tlen = unsafe {
+        GetTimeFormatEx(
+            PCWSTR::null(),
+            TIME_NOSECONDS,
+            Some(&st),
+            PCWSTR::null(),
+            Some(&mut time_buf),
+        )
+    };
+    if dlen > 1 && tlen > 1 {
+        let d = String::from_utf16_lossy(&date_buf[..(dlen as usize - 1)]);
+        let t = String::from_utf16_lossy(&time_buf[..(tlen as usize - 1)]);
+        return format!("{d} {t}");
+    }
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}",
         st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute
     )
+}
+
+/// Formats a file byte count matching Windows Explorer Details view (`ceil(bytes / 1024)` in KB).
+pub fn format_details_kb_size(bytes: u64) -> String {
+    let kb = if bytes == 0 { 0 } else { bytes.div_ceil(1024) };
+    let digits = kb.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + 3);
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 && (digits.len() - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.push_str(" KB");
+    out
 }
 
 /// Formats a concise Windows Explorer item type string from extension and directory flag.
@@ -652,31 +695,48 @@ impl ViewportState {
             return false;
         }
         let cols = self.column_count().max(1);
+        let was_none = self.focused_idx.is_none();
         let cur = self.focused_idx.unwrap_or(0).min(item_count - 1);
         let page_items = self.visible_range(item_count).len().max(cols);
 
-        let next = match vk {
-            x if x == VK_UP.0 => {
-                if self.focused_idx.is_none() {
+        let next = if was_none {
+            match vk {
+                x if x == VK_UP.0
+                    || x == VK_DOWN.0
+                    || x == VK_LEFT.0
+                    || x == VK_RIGHT.0
+                    || x == VK_HOME.0
+                    || x == VK_PRIOR.0 =>
+                {
                     0
-                } else {
-                    cur.saturating_sub(cols)
                 }
+                x if x == VK_END.0 || x == VK_NEXT.0 => item_count - 1,
+                _ => return false,
             }
-            x if x == VK_DOWN.0 => {
-                if self.focused_idx.is_none() {
-                    0
-                } else {
-                    (cur + cols).min(item_count - 1)
+        } else {
+            match vk {
+                x if x == VK_UP.0 => {
+                    if cols > 1 && cur < cols {
+                        cur
+                    } else {
+                        cur.saturating_sub(cols)
+                    }
                 }
+                x if x == VK_DOWN.0 => {
+                    if cols > 1 && (cur / cols) == ((item_count - 1) / cols) {
+                        cur
+                    } else {
+                        (cur + cols).min(item_count - 1)
+                    }
+                }
+                x if x == VK_LEFT.0 => cur.saturating_sub(1),
+                x if x == VK_RIGHT.0 => (cur + 1).min(item_count - 1),
+                x if x == VK_HOME.0 => 0,
+                x if x == VK_END.0 => item_count - 1,
+                x if x == VK_PRIOR.0 => cur.saturating_sub(page_items),
+                x if x == VK_NEXT.0 => (cur + page_items).min(item_count - 1),
+                _ => return false,
             }
-            x if x == VK_LEFT.0 => cur.saturating_sub(1),
-            x if x == VK_RIGHT.0 => (cur + 1).min(item_count - 1),
-            x if x == VK_HOME.0 => 0,
-            x if x == VK_END.0 => item_count - 1,
-            x if x == VK_PRIOR.0 => cur.saturating_sub(page_items),
-            x if x == VK_NEXT.0 => (cur + page_items).min(item_count - 1),
-            _ => return false,
         };
 
         if shift {
@@ -687,7 +747,9 @@ impl ViewportState {
             } else {
                 (next, anchor)
             };
-            selection.clear();
+            if !ctrl {
+                selection.clear();
+            }
             for i in lo..=hi {
                 selection.insert(i);
             }
@@ -1101,7 +1163,7 @@ impl ViewportState {
         // Col 3: Size
         let w3 = self.col_widths[3].max(MIN_COL_WIDTH_DIP);
         if !is_dir || entry.size > 0 {
-            let size_str = format_byte_size(entry.size);
+            let size_str = format_details_kb_size(entry.size);
             let col3_rect = Rect::new(x + 8.0, row_rect.y, (w3 - 14.0).max(0.0), row_rect.height);
             rt.draw_text(&size_str, &graphics.text_small, col3_rect, theme.text_secondary);
         }
@@ -1383,5 +1445,50 @@ mod tests {
             vp.empty_state_message(Some("Custom error")),
             "Custom error"
         );
+    }
+
+    #[test]
+    fn test_viewport_ctrl_shift_arrow_and_grid_boundaries() {
+        let mut vp = ViewportState::new();
+        // 800px width in LargeIcons => multiple columns
+        vp.set_layout(Rect::new(0.0, 0.0, 800.0, 600.0), ViewMode::LargeIcons);
+        let cols = vp.column_count();
+        assert!(cols >= 4, "expected >= 4 grid cols, got {cols}");
+
+        // Initial VK_RIGHT with focused_idx == None lands on 0 (not 1).
+        let mut sel = HashSet::new();
+        assert!(vp.navigate_key(VK_RIGHT.0, false, false, 10, &mut sel));
+        assert_eq!(vp.focused_idx, Some(0));
+        assert_eq!(sel, HashSet::from([0]));
+
+        // Move to col 2 in row 0 -> VK_UP must stay on col 2 (not jump to 0).
+        assert!(vp.navigate_key(VK_RIGHT.0, false, false, 10, &mut sel));
+        assert!(vp.navigate_key(VK_RIGHT.0, false, false, 10, &mut sel));
+        assert_eq!(vp.focused_idx, Some(2));
+        assert!(vp.navigate_key(VK_UP.0, false, false, 10, &mut sel));
+        assert_eq!(vp.focused_idx, Some(2));
+
+        // On last row item (cols), VK_DOWN must stay on item (cols) instead of jumping to 9.
+        vp.click_item(cols, false, false, &mut sel);
+        assert!(vp.navigate_key(VK_DOWN.0, false, false, cols + 2, &mut sel));
+        assert_eq!(vp.focused_idx, Some(cols));
+
+        // Ctrl+Shift+Arrow preserves non-contiguous selections.
+        let mut sel2 = HashSet::from([0]);
+        vp.click_item(2, true, false, &mut sel2); // anchor=2, sel2={0,2}
+        assert!(vp.navigate_key(VK_RIGHT.0, true, true, 10, &mut sel2));
+        assert!(sel2.contains(&0));
+        assert!(sel2.contains(&2));
+        assert!(sel2.contains(&3));
+    }
+
+    #[test]
+    fn test_viewport_explorer_kb_size_and_filetime() {
+        assert_eq!(format_details_kb_size(0), "0 KB");
+        assert_eq!(format_details_kb_size(1), "1 KB");
+        assert_eq!(format_details_kb_size(500), "1 KB");
+        assert_eq!(format_details_kb_size(1_572_864), "1,536 KB");
+        let ft = format_filetime(133_500_000_000_000_000);
+        assert!(!ft.is_empty());
     }
 }

@@ -70,6 +70,15 @@ pub struct DetailsContent {
     pub fields: Vec<(String, String)>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CachedDetailsKey {
+    location: Location,
+    generation: u64,
+    selection_version: u64,
+    home_selected: Option<HomeCardId>,
+    item_count: usize,
+}
+
 /// Right-hand Details pane displaying a large thumbnail/icon preview and metadata for the
 /// current location or selected item(s).
 #[derive(Debug, Clone, Default)]
@@ -78,6 +87,9 @@ pub struct DetailsPaneState {
     pub scroll_offset: f32,
     pub content_height: f32,
     pub scrollbar: FluentScrollbar,
+    cached: Option<(CachedDetailsKey, DetailsContent)>,
+    #[cfg(test)]
+    cache_build_count: usize,
 }
 
 impl DetailsPaneState {
@@ -248,12 +260,30 @@ impl DetailsPaneState {
         }
 
         let is_recycle = matches!(location, Location::RecycleBin);
-        let selected_entries: Vec<usize> = selection
-            .iter()
-            .filter_map(|&vi| view_indices.get(vi).map(|&ei| ei as usize))
-            .collect();
+        let mut selected_count = 0usize;
+        let mut first_entry_idx = 0usize;
+        let mut total_bytes: u64 = 0;
+        let mut dirs = 0usize;
+        let mut files = 0usize;
+        for &vi in selection {
+            let Some(&ei) = view_indices.get(vi) else {
+                continue;
+            };
+            let entry_idx = ei as usize;
+            if selected_count == 0 {
+                first_entry_idx = entry_idx;
+            }
+            selected_count += 1;
+            let entry = snap.entry(entry_idx);
+            if entry.flags.contains(EntryFlags::DIR) {
+                dirs += 1;
+            } else {
+                files += 1;
+                total_bytes = total_bytes.saturating_add(entry.size);
+            }
+        }
 
-        if selected_entries.is_empty() {
+        if selected_count == 0 {
             let heading = location_title(location);
             let loc_str = match location {
                 Location::Path(p) => p.to_string_lossy().into_owned(),
@@ -272,8 +302,8 @@ impl DetailsPaneState {
             };
         }
 
-        if selected_entries.len() == 1 {
-            let entry_idx = selected_entries[0];
+        if selected_count == 1 {
+            let entry_idx = first_entry_idx;
             let entry = snap.entry(entry_idx);
             let is_dir = entry.flags.contains(EntryFlags::DIR);
             let heading = snap.name_str(entry_idx).to_string();
@@ -316,21 +346,8 @@ impl DetailsPaneState {
             };
         }
 
-        let count = selected_entries.len();
-        let mut total_bytes: u64 = 0;
-        let mut dirs = 0usize;
-        let mut files = 0usize;
-        for entry_idx in selected_entries {
-            let entry = snap.entry(entry_idx);
-            if entry.flags.contains(EntryFlags::DIR) {
-                dirs += 1;
-            } else {
-                files += 1;
-                total_bytes = total_bytes.saturating_add(entry.size);
-            }
-        }
         DetailsContent {
-            heading: format!("{count} items selected"),
+            heading: format!("{selected_count} items selected"),
             preview: DetailsPreview::Glyph {
                 glyph: "\u{E8B3}",
                 accent: true,
@@ -343,6 +360,48 @@ impl DetailsPaneState {
                 ("Total size".to_string(), format_byte_size(total_bytes)),
             ],
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_or_build_content(
+        &mut self,
+        location: &Location,
+        snap: &DirSnapshot,
+        view_indices: &[u32],
+        selection: &HashSet<usize>,
+        home_view: Option<&HomeViewState>,
+        generation: u64,
+        selection_version: u64,
+    ) -> &DetailsContent {
+        let home_selected = home_view.and_then(|hv| hv.selected);
+        let item_count = if matches!(location, Location::Home | Location::ThisPc) {
+            home_view.map_or(0, HomeViewState::total_items)
+        } else {
+            view_indices.len()
+        };
+        let cache_hit = self.cached.as_ref().is_some_and(|(k, _)| {
+            k.location == *location
+                && k.generation == generation
+                && k.selection_version == selection_version
+                && k.home_selected == home_selected
+                && k.item_count == item_count
+        });
+        if !cache_hit {
+            let key = CachedDetailsKey {
+                location: location.clone(),
+                generation,
+                selection_version,
+                home_selected,
+                item_count,
+            };
+            let content = Self::build_content(location, snap, view_indices, selection, home_view);
+            #[cfg(test)]
+            {
+                self.cache_build_count += 1;
+            }
+            self.cached = Some((key, content));
+        }
+        &self.cached.as_ref().expect("details cache populated").1
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -360,11 +419,55 @@ impl DetailsPaneState {
         dpi: u32,
         home_view: Option<&HomeViewState>,
     ) {
+        self.render_cached(
+            rt,
+            graphics,
+            theme,
+            location,
+            snap,
+            view_indices,
+            selection,
+            base_dir,
+            icon_cache,
+            dpi,
+            home_view,
+            0,
+            0,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_cached(
+        &mut self,
+        rt: &mut WindowRenderTarget,
+        graphics: &SharedGraphics,
+        theme: &ThemeTokens,
+        location: &Location,
+        snap: &DirSnapshot,
+        view_indices: &[u32],
+        selection: &HashSet<usize>,
+        base_dir: Option<&Path>,
+        icon_cache: &IconAndThumbCache,
+        dpi: u32,
+        home_view: Option<&HomeViewState>,
+        generation: u64,
+        selection_version: u64,
+    ) {
         if self.rect.width <= 0.0 || self.rect.height <= 0.0 {
             return;
         }
 
-        let content = Self::build_content(location, snap, view_indices, selection, home_view);
+        let content = self
+            .get_or_build_content(
+                location,
+                snap,
+                view_indices,
+                selection,
+                home_view,
+                generation,
+                selection_version,
+            )
+            .clone();
         self.sync_content_height(content.fields.len());
 
         rt.push_clip(self.rect);
@@ -590,5 +693,42 @@ mod tests {
             .any(|(k, v)| k == "Type" && v == "Local Disk"));
         assert!(drive_content.fields.iter().any(|(k, _)| k == "Capacity"));
         assert!(drive_content.fields.iter().any(|(k, _)| k == "Free space"));
+    }
+
+    #[test]
+    fn test_details_pane_caches_content_for_large_selection() {
+        let mut snap = DirSnapshot::with_capacity(200);
+        let mut view = Vec::with_capacity(200);
+        let mut sel = HashSet::with_capacity(200);
+        for i in 0..200u32 {
+            snap.push_entry(
+                &format!("f_{i}.txt"),
+                "",
+                100,
+                1,
+                1,
+                0x20,
+                -1,
+                EntryFlags::ARCHIVE,
+            );
+            view.push(i);
+            sel.insert(i as usize);
+        }
+        let loc = Location::Path(PathBuf::from(r"C:\Test"));
+        let mut dp = DetailsPaneState::new();
+        let c1 = dp.get_or_build_content(&loc, &snap, &view, &sel, None, 1, 1).clone();
+        assert_eq!(c1.heading, "200 items selected");
+        assert_eq!(dp.cache_build_count, 1);
+
+        // Repeated calls with same version must reuse cached content without rebuilding.
+        let c2 = dp.get_or_build_content(&loc, &snap, &view, &sel, None, 1, 1).clone();
+        assert_eq!(c1, c2);
+        assert_eq!(dp.cache_build_count, 1);
+
+        // Bumping selection_version invalidates the cache.
+        sel.remove(&0);
+        let c3 = dp.get_or_build_content(&loc, &snap, &view, &sel, None, 1, 2).clone();
+        assert_eq!(c3.heading, "199 items selected");
+        assert_eq!(dp.cache_build_count, 2);
     }
 }

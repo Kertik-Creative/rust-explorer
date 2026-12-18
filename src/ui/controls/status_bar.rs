@@ -20,6 +20,10 @@ pub fn format_byte_size(bytes: u64) -> String {
         val /= 1024.0;
         unit_idx += 1;
     }
+    if val >= 1023.5 && unit_idx + 1 < UNITS.len() {
+        val /= 1024.0;
+        unit_idx += 1;
+    }
     let unit = UNITS[unit_idx];
     if val < 10.0 {
         format!("{val:.2} {unit}")
@@ -239,5 +243,6 @@ mod tests {
             ),
             "3 items selected  12.4 GB"
         );
+        assert_eq!(format_byte_size(1024 * 1024 - 1), "1.00 MB");
     }
 }

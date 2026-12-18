@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows::core::{w, PCWSTR};
@@ -24,7 +24,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowTextLengthW, GetWindowTextW, IsWindow, PostMessageW, SendMessageW,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, EN_CHANGE, GWLP_USERDATA, GWLP_WNDPROC,
     SWP_NOACTIVATE, SWP_NOZORDER, WM_APP, WM_CHAR, WM_CLEAR, WM_COMMAND, WM_CTLCOLOREDIT, WM_CUT,
-    WM_KEYDOWN, WM_KILLFOCUS, WM_NCDESTROY, WM_PASTE, WM_SETFONT, WNDPROC, WS_CHILD, WS_VISIBLE,
+    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_NCDESTROY,
+    WM_PASTE, WM_SETFONT, WNDPROC, WS_CHILD, WS_VISIBLE,
 };
 
 use crate::core::snapshot::{split_stem_ext, validate_filename};
@@ -242,18 +243,20 @@ fn spawn_autocomplete_worker(
     input: String,
     generation: u64,
     shared: Arc<AutocompleteShared>,
+    hwnd_alive: Arc<AtomicBool>,
 ) {
     let hwnd_raw = edit_hwnd.0 as usize;
     let _ = std::thread::Builder::new()
         .name("inline-edit-autocomplete".to_string())
         .spawn(move || {
-            if shared.current_generation() != generation {
+            if !hwnd_alive.load(Ordering::Acquire) || shared.current_generation() != generation {
                 return;
             }
             let Some(completed) = autocomplete_path(&input) else {
                 return;
             };
-            if !shared.store_if_current(generation, completed) {
+            if !hwnd_alive.load(Ordering::Acquire) || !shared.store_if_current(generation, completed)
+            {
                 return;
             }
             let target_hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
@@ -283,6 +286,8 @@ struct OverlayInner {
     validation_error: Option<String>,
     events: VecDeque<InlineEditEvent>,
     autocomplete: Arc<AutocompleteShared>,
+    hwnd_alive: Arc<AtomicBool>,
+    in_ime_composition: bool,
     closing: bool,
 }
 
@@ -471,6 +476,8 @@ impl InlineEditOverlay {
             validation_error: None,
             events: VecDeque::new(),
             autocomplete: Arc::new(AutocompleteShared::new()),
+            hwnd_alive: Arc::new(AtomicBool::new(true)),
+            in_ime_composition: false,
             closing: false,
         }));
 
@@ -710,6 +717,7 @@ impl InlineEditOverlay {
             let hwnd = {
                 let mut state = rc.borrow_mut();
                 state.closing = true;
+                state.hwnd_alive.store(false, Ordering::Release);
                 state.invalidate_autocomplete();
                 state.edit_hwnd
             };
@@ -742,8 +750,22 @@ unsafe extern "system" fn edit_subclass_proc(
     let orig_proc = inner_rc.borrow().orig_proc;
 
     match msg {
+        WM_IME_STARTCOMPOSITION => {
+            if let Ok(mut state) = inner_rc.try_borrow_mut() {
+                state.in_ime_composition = true;
+            }
+        }
+        WM_IME_ENDCOMPOSITION => {
+            if let Ok(mut state) = inner_rc.try_borrow_mut() {
+                state.in_ime_composition = false;
+            }
+        }
         WM_KEYDOWN => {
+            let in_ime = inner_rc.try_borrow().is_ok_and(|s| s.in_ime_composition);
             let vk = wparam.0 as u16;
+            if in_ime && matches!(vk, x if x == VK_RETURN.0 || x == VK_ESCAPE.0 || x == VK_TAB.0) {
+                return unsafe { CallWindowProcW(orig_proc, hwnd, msg, wparam, lparam) };
+            }
             if vk == VK_RETURN.0 {
                 let text = read_hwnd_text(hwnd);
                 let invalidate_parent = {
@@ -793,14 +815,18 @@ unsafe extern "system" fn edit_subclass_proc(
                     let state = inner_rc.borrow();
                     if matches!(state.mode, InlineEditMode::AddressBar) && !state.closing {
                         let generation = state.autocomplete.bump_generation();
-                        Some((generation, Arc::clone(&state.autocomplete)))
+                        Some((
+                            generation,
+                            Arc::clone(&state.autocomplete),
+                            Arc::clone(&state.hwnd_alive),
+                        ))
                     } else {
                         None
                     }
                 };
-                if let Some((generation, shared)) = task {
+                if let Some((generation, shared, alive)) = task {
                     let current = read_hwnd_text(hwnd);
-                    spawn_autocomplete_worker(hwnd, current, generation, shared);
+                    spawn_autocomplete_worker(hwnd, current, generation, shared, alive);
                     return LRESULT(0);
                 }
             } else if vk == VK_BACK.0 || vk == VK_DELETE.0 {
@@ -808,8 +834,9 @@ unsafe extern "system" fn edit_subclass_proc(
             }
         }
         WM_CHAR => {
+            let in_ime = inner_rc.try_borrow().is_ok_and(|s| s.in_ime_composition);
             let ch = wparam.0 as u32;
-            if ch == b'\r' as u32 || ch == b'\n' as u32 || ch == 0x1B || ch == b'\t' as u32 {
+            if !in_ime && (ch == b'\r' as u32 || ch == b'\n' as u32 || ch == 0x1B || ch == b'\t' as u32) {
                 return LRESULT(0);
             }
             inner_rc.borrow().invalidate_autocomplete();
@@ -845,7 +872,10 @@ unsafe extern "system" fn edit_subclass_proc(
             }
         }
         WM_NCDESTROY => {
-            inner_rc.borrow().invalidate_autocomplete();
+            if let Ok(state) = inner_rc.try_borrow() {
+                state.hwnd_alive.store(false, Ordering::Release);
+                state.invalidate_autocomplete();
+            }
             unsafe {
                 if let Some(proc_fn) = orig_proc {
                     SetWindowLongPtrW(hwnd, GWLP_WNDPROC, proc_fn as usize as isize);
@@ -1231,6 +1261,63 @@ mod tests {
         );
 
         overlay.close();
+        unsafe {
+            let _ = DestroyWindow(host.hwnd());
+        }
+    }
+
+    #[test]
+    fn test_inline_edit_ime_composition_and_alive_flag() {
+        let _com = crate::shell::StaComGuard::init().expect("STA COM");
+        let graphics = std::rc::Rc::new(crate::ui::renderer::SharedGraphics::new().expect("graphics"));
+        let host = crate::ui::window::ExplorerWindowHost::create(
+            graphics,
+            crate::ui::window::WindowConfig {
+                title: "IME Test".to_string(),
+                visible: false,
+                ..Default::default()
+            },
+            Box::new(crate::ui::window::NoopWindowHandler),
+        )
+        .expect("host");
+
+        let mut overlay = InlineEditOverlay::new();
+        overlay
+            .open(
+                host.hwnd(),
+                Rect::new(20.0, 20.0, 240.0, 26.0),
+                96,
+                host.theme(),
+                InlineEditMode::Rename {
+                    target_idx: 0,
+                    is_dir: false,
+                },
+                "test.txt",
+            )
+            .expect("open rename");
+
+        let edit_hwnd = overlay.hwnd().expect("edit hwnd");
+        let alive_ref = Arc::clone(&overlay.inner.as_ref().unwrap().borrow().hwnd_alive);
+        assert!(alive_ref.load(Ordering::Acquire));
+
+        unsafe {
+            let _ = SendMessageW(edit_hwnd, WM_IME_STARTCOMPOSITION, Some(WPARAM(0)), Some(LPARAM(0)));
+            let _ = SendMessageW(edit_hwnd, WM_KEYDOWN, Some(WPARAM(VK_RETURN.0 as usize)), Some(LPARAM(0)));
+            let _ = SendMessageW(edit_hwnd, WM_KEYDOWN, Some(WPARAM(VK_ESCAPE.0 as usize)), Some(LPARAM(0)));
+        }
+        assert!(
+            overlay.pop_event().is_none(),
+            "Enter/Esc during IME composition must not emit Commit/Cancel"
+        );
+
+        unsafe {
+            let _ = SendMessageW(edit_hwnd, WM_IME_ENDCOMPOSITION, Some(WPARAM(0)), Some(LPARAM(0)));
+            let _ = SendMessageW(edit_hwnd, WM_KEYDOWN, Some(WPARAM(VK_ESCAPE.0 as usize)), Some(LPARAM(0)));
+        }
+        assert_eq!(overlay.pop_event(), Some(InlineEditEvent::Cancelled));
+
+        overlay.close();
+        assert!(!alive_ref.load(Ordering::Acquire));
         unsafe {
             let _ = DestroyWindow(host.hwnd());
         }
