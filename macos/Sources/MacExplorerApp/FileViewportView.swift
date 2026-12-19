@@ -169,13 +169,13 @@ final class FileViewportView: NSView, NSTextFieldDelegate, NSDraggingSource {
     }
 
     func beginInlineRenameForSelection() {
-        guard location != .recycleBin else { return }
+        guard location != .recycleBin, location != .network else { return }
         guard selectedIndices.count == 1, let pos = selectedIndices.first else { return }
         beginInlineRename(atPos: pos)
     }
 
     func beginInlineRename(atPos pos: Int) {
-        guard location != .recycleBin, pos >= 0, pos < viewIndices.count else { return }
+        guard location != .recycleBin, location != .network, pos >= 0, pos < viewIndices.count else { return }
         let entry = snapshot.entries[viewIndices[pos]]
         renamingPos = pos
         scrollToEntry(atPos: pos)

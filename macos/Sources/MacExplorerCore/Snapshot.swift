@@ -4,6 +4,8 @@ public enum Location: Equatable, Hashable, Sendable {
     case home
     case thisPc
     case recycleBin
+    case network
+    case lanShare(addr: String, hostName: String, shareId: String, shareName: String, relPath: String)
     case path(URL)
 
     public var key: String {
@@ -11,6 +13,13 @@ public enum Location: Equatable, Hashable, Sendable {
         case .home: return "virtual:home"
         case .thisPc: return "virtual:this_pc"
         case .recycleBin: return "virtual:recycle_bin"
+        case .network: return "virtual:network"
+        case .lanShare(let addr, _, let shareId, _, let relPath):
+            let trimmed = relPath.trimmingCharacters(in: CharacterSet(charactersIn: "/\\"))
+            if trimmed.isEmpty {
+                return "lan://\(addr.lowercased())/\(shareId)"
+            }
+            return "lan://\(addr.lowercased())/\(shareId)/\(trimmed.lowercased())"
         case .path(let url): return url.standardizedFileURL.path.lowercased()
         }
     }
@@ -20,6 +29,17 @@ public enum Location: Equatable, Hashable, Sendable {
         case .home: return "Home"
         case .thisPc: return "This Mac"
         case .recycleBin: return "Trash"
+        case .network: return "Network"
+        case .lanShare(_, let hostName, _, let shareName, let relPath):
+            let trimmed = relPath.trimmingCharacters(in: CharacterSet(charactersIn: "/\\"))
+            if trimmed.isEmpty {
+                return "\(shareName) (\(hostName))"
+            }
+            let parts = trimmed.split(whereSeparator: { $0 == "/" || $0 == "\\" })
+            if let last = parts.last, !last.isEmpty {
+                return String(last)
+            }
+            return "\(shareName) (\(hostName))"
         case .path(let url):
             let p = url.standardizedFileURL.path
             if p == "/" { return "Macintosh HD" }
@@ -33,8 +53,37 @@ public enum Location: Equatable, Hashable, Sendable {
         case .home: return "Home"
         case .thisPc: return "This Mac"
         case .recycleBin: return "Trash"
+        case .network: return "Network"
+        case .lanShare(let addr, _, let shareId, _, let relPath):
+            return LanShare.shareLanURI(addr: addr, shareId: shareId, relPath: relPath)
         case .path(let url): return url.path
         }
+    }
+
+    public var displayName: String { title }
+    public var pathString: String { editText }
+
+    public var parent: Location? {
+        switch self {
+        case .home:
+            return nil
+        case .thisPc, .recycleBin, .network:
+            return .home
+        case .lanShare(let addr, let hostName, let shareId, let shareName, let relPath):
+            if let parentRel = LanShare.popRelPath(relPath) {
+                return .lanShare(addr: addr, hostName: hostName, shareId: shareId, shareName: shareName, relPath: parentRel)
+            }
+            return .network
+        case .path(let url):
+            let std = url.standardizedFileURL.path
+            if std == "/" { return .thisPc }
+            return .path(url.deletingLastPathComponent())
+        }
+    }
+
+    public var lanURI: String? {
+        guard case .lanShare(let addr, _, let shareId, _, let relPath) = self else { return nil }
+        return LanShare.shareLanURI(addr: addr, shareId: shareId, relPath: relPath)
     }
 }
 

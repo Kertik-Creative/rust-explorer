@@ -39,15 +39,30 @@ final class DetailsPaneView: NSView {
 
         if selectedEntries.isEmpty {
             let symName: String
+            let isAccent: Bool
             switch location {
-            case .home: symName = "house.fill"
-            case .thisPc: symName = "desktopcomputer"
-            case .recycleBin: symName = "trash"
-            case .path: symName = "folder.fill"
+            case .home:
+                symName = "house.fill"
+                isAccent = true
+            case .thisPc:
+                symName = "desktopcomputer"
+                isAccent = true
+            case .recycleBin:
+                symName = "trash"
+                isAccent = true
+            case .network:
+                symName = "network"
+                isAccent = true
+            case .lanShare:
+                symName = "externaldrive.connected.to.line.below"
+                isAccent = true
+            case .path:
+                symName = "folder.fill"
+                isAccent = false
             }
             if let img = NSImage(systemSymbolName: symName, accessibilityDescription: nil) {
                 img.isTemplate = true
-                let tint: NSColor = (location == .home || location == .thisPc || location == .recycleBin) ? theme.accent : theme.folderAmber
+                let tint: NSColor = isAccent ? theme.accent : theme.folderAmber
                 tint.set()
                 img.draw(in: CGRect(x: (w - 64) * 0.5, y: y + 8, width: 64, height: 64))
             }
@@ -70,15 +85,31 @@ final class DetailsPaneView: NSView {
                     .paragraphStyle: centerPara
                 ]
             )
-            y += 30
-            ("Select an item to view details." as NSString).draw(
-                in: CGRect(x: padX, y: y, width: innerW, height: 34),
-                withAttributes: [
-                    .font: NSFont.systemFont(ofSize: 11.5),
-                    .foregroundColor: theme.textDisabled,
-                    .paragraphStyle: centerPara
+            if case .lanShare(let addr, let hostName, let shareId, _, let relPath) = location {
+                y += 28
+                theme.borderHairline.setFill()
+                NSRect(x: padX, y: y, width: innerW, height: 1).fill()
+                y += 14
+                let uri = LanShare.shareLanURI(addr: addr, shareId: shareId, relPath: relPath)
+                let lanRows: [(String, String)] = [
+                    ("Host", "\(hostName) (\(addr))"),
+                    ("Address", uri),
+                    ("Items", "\(totalItemCount)")
                 ]
-            )
+                for (k, v) in lanRows {
+                    y = drawMetaRow(key: k, value: v, y: y, padX: padX, innerW: innerW, theme: theme, para: leftPara)
+                }
+            } else {
+                y += 30
+                ("Select an item to view details." as NSString).draw(
+                    in: CGRect(x: padX, y: y, width: innerW, height: 34),
+                    withAttributes: [
+                        .font: NSFont.systemFont(ofSize: 11.5),
+                        .foregroundColor: theme.textDisabled,
+                        .paragraphStyle: centerPara
+                    ]
+                )
+            }
             contentHeight = y + scrollY + 40
             return
         }

@@ -25,6 +25,7 @@ struct ExplorerTabModel {
     var selectionVersion: UInt64
     var pendingSelectNames: Set<String>?
     var pendingRenameName: String?
+    var lanWritable: Bool = false
 
     var title: String {
         if searchActive && !searchQueryText.isEmpty {
@@ -111,6 +112,8 @@ final class ExplorerTabStripView: NSView {
             case .home: symName = "house.fill"
             case .thisPc: symName = "desktopcomputer"
             case .recycleBin: symName = "trash"
+            case .network: symName = "network"
+            case .lanShare: symName = "externaldrive.connected.to.line.below"
             case .path: symName = "folder.fill"
             }
             if let img = NSImage(systemSymbolName: symName, accessibilityDescription: nil) {
