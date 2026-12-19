@@ -15,5 +15,5 @@
     <choice id="com.macostools.MacExplorer.pkg" visible="false">
         <pkg-ref id="com.macostools.MacExplorer.pkg"/>
     </choice>
-    <pkg-ref id="com.macostools.MacExplorer.pkg" version="0.1.0" onConclusion="none">MacExplorerComponent.pkg</pkg-ref>
+    <pkg-ref id="com.macostools.MacExplorer.pkg" version="0.3.0" onConclusion="none">MacExplorerComponent.pkg</pkg-ref>
 </installer-gui-script>

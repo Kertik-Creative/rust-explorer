@@ -14,9 +14,127 @@ final class ExplorerAppState {
 
     private var clipboardIsCut: Bool = false
     private var clipboardChangeCount: Int = -1
+    private(set) var lanService: LanShareService?
+    private var pinCache: [String: String] = [:]
+    private var updateCheckInFlight = false
 
     private init() {
         self.config = ExplorerConfig.load()
+    }
+
+    func startLanService() {
+        guard lanService == nil else { return }
+        do {
+            let service = try LanShareService.start(initialShares: config.sharedFolders) {
+                DispatchQueue.main.async {
+                    ExplorerAppState.shared.syncLanPeersAcrossWindows()
+                }
+            }
+            self.lanService = service
+            DiagnosticLog.shared.record("LAN share service listening on \(service.localAddrDisplay())")
+        } catch {
+            DiagnosticLog.shared.record("Failed to start LAN share service: \(error.localizedDescription)")
+        }
+    }
+
+    func stopLanService() {
+        lanService?.shutdown()
+        lanService = nil
+    }
+
+    func lanPeers() -> [DiscoveredPeer] {
+        lanService?.peers() ?? []
+    }
+
+    func syncLanPeersAcrossWindows() {
+        let peers = lanPeers()
+        for win in windows {
+            win.applyLanPeersUpdate(peers)
+        }
+    }
+
+    func persistLanSharesFromService() {
+        guard let service = lanService else { return }
+        config.sharedFolders = service.localShares()
+        saveConfig()
+        syncConfigAcrossWindows()
+    }
+
+    func cachedPin(addr: String, shareId: String) -> String? {
+        pinCache["\(addr.lowercased())|\(shareId)"]
+    }
+
+    func setCachedPin(_ pin: String?, addr: String, shareId: String) {
+        let key = "\(addr.lowercased())|\(shareId)"
+        if let p = pin, !p.isEmpty {
+            pinCache[key] = p
+        } else {
+            pinCache.removeValue(forKey: key)
+        }
+    }
+
+    func checkForUpdates(silentIfUpToDate: Bool) {
+        guard !updateCheckInFlight else { return }
+        updateCheckInFlight = true
+        AppUpdater.checkLatestRelease { result in
+            DispatchQueue.main.async {
+                ExplorerAppState.shared.updateCheckInFlight = false
+                switch result {
+                case .success(.upToDate(let current, let latestTag)):
+                    if !silentIfUpToDate {
+                        LanDialogs.showInfo(
+                            title: "Up to Date",
+                            message: "Mac Explorer v\(current) is up to date (latest release: \(latestTag))."
+                        )
+                    }
+                case .success(.available(let current, let release)):
+                    let choice = LanDialogs.promptUpdateAvailable(current: current, release: release)
+                    switch choice {
+                    case .downloadAndInstall:
+                        guard let kind = release.assetKind else { return }
+                        AppUpdater.downloadInstaller(release: release) { dlResult in
+                            DispatchQueue.main.async {
+                                switch dlResult {
+                                case .success(let installerURL):
+                                    do {
+                                        try AppUpdater.launchInstaller(at: installerURL, kind: kind)
+                                        if kind == .setupBinary {
+                                            NSApp.terminate(nil)
+                                        }
+                                    } catch {
+                                        LanDialogs.showInfo(
+                                            title: "Install Failed",
+                                            message: "Could not launch installer: \(error.localizedDescription)",
+                                            isError: true
+                                        )
+                                    }
+                                case .failure(let err):
+                                    LanDialogs.showInfo(
+                                        title: "Download Failed",
+                                        message: err.localizedDescription,
+                                        isError: true
+                                    )
+                                }
+                            }
+                        }
+                    case .openReleasesPage:
+                        if let url = URL(string: release.htmlURL) {
+                            NSWorkspace.shared.open(url)
+                        }
+                    case .later:
+                        break
+                    }
+                case .failure(let err):
+                    if !silentIfUpToDate {
+                        LanDialogs.showInfo(
+                            title: "Update Check Failed",
+                            message: err.localizedDescription,
+                            isError: true
+                        )
+                    }
+                }
+            }
+        }
     }
 
     func allocateTabID() -> UInt64 {
@@ -396,15 +514,24 @@ final class ExplorerWindowController: NSWindowController,
         let cfg = ExplorerAppState.shared.config
         let pinnedURLs = cfg.pinnedFolders.map { URL(fileURLWithPath: $0) }
         navPane.pinnedFolders = pinnedURLs
+        navPane.lanPeers = ExplorerAppState.shared.lanPeers()
         homeView.pinnedFolders = pinnedURLs
         viewport.showExtensions = cfg.showExtensions
         commandBar.showHidden = cfg.showHidden
         commandBar.showExtensions = cfg.showExtensions
+        commandBar.checkUpdatesOnStartup = cfg.checkUpdatesOnStartup
         commandBar.detailsOpen = cfg.showDetailsPane
         performLayout()
         if !tabs.isEmpty {
             rebuildActiveTabViewIndices()
             syncUIStateFromActiveTab()
+        }
+    }
+
+    func applyLanPeersUpdate(_ peers: [DiscoveredPeer]) {
+        navPane.lanPeers = peers
+        if activeTabIndex >= 0 && activeTabIndex < tabs.count && tabs[activeTabIndex].location == .network {
+            reloadActiveTab(resetScroll: false)
         }
     }
 
@@ -524,6 +651,13 @@ final class ExplorerWindowController: NSWindowController,
         commandBar.currentSortOrder = tab.sortOrder
         commandBar.showHidden = cfg.showHidden
         commandBar.showExtensions = cfg.showExtensions
+        commandBar.checkUpdatesOnStartup = cfg.checkUpdatesOnStartup
+        commandBar.lanWritable = tab.lanWritable
+        if case .path(let url) = tab.location {
+            commandBar.currentShare = ExplorerAppState.shared.lanService?.findShare(byPath: url.path)
+        } else {
+            commandBar.currentShare = nil
+        }
 
         detailsPane.location = tab.location
         detailsPane.totalItemCount = totalCount
@@ -563,8 +697,7 @@ final class ExplorerWindowController: NSWindowController,
     private func canNavigateUp(from loc: Location) -> Bool {
         switch loc {
         case .home: return false
-        case .thisPc, .recycleBin: return true
-        case .path: return true
+        case .thisPc, .recycleBin, .network, .lanShare, .path: return true
         }
     }
 
@@ -599,6 +732,7 @@ final class ExplorerWindowController: NSWindowController,
         }
 
         tabs[activeTabIndex].location = loc
+        tabs[activeTabIndex].lanWritable = false
         let prefs = ExplorerAppState.shared.config.viewPrefs(for: loc.key)
         tabs[activeTabIndex].viewMode = prefs.viewMode
         tabs[activeTabIndex].sortCol = prefs.sortCol
@@ -632,8 +766,14 @@ final class ExplorerWindowController: NSWindowController,
         switch loc {
         case .home:
             return
-        case .thisPc, .recycleBin:
+        case .thisPc, .recycleBin, .network:
             navigate(to: .home)
+        case .lanShare(let addr, let hostName, let shareId, let shareName, let relPath):
+            if let parentRel = LanShare.popRelPath(relPath) {
+                navigate(to: .lanShare(addr: addr, hostName: hostName, shareId: shareId, shareName: shareName, relPath: parentRel))
+            } else {
+                navigate(to: .network)
+            }
         case .path(let url):
             let std = url.standardizedFileURL.path
             if std == "/" {
@@ -672,6 +812,65 @@ final class ExplorerWindowController: NSWindowController,
                 let snap = DirectoryScanner.scanTrash()
                 DispatchQueue.main.async {
                     self?.applyScannedSnapshot(snap, error: nil, tabID: tabID, gen: gen)
+                }
+            }
+        case .network:
+            let peers = ExplorerAppState.shared.lanPeers()
+            var entries: [FileEntry] = []
+            for peer in peers {
+                for share in peer.shares {
+                    let badge = share.writable ? "RW" : "RO"
+                    let lock = share.pinRequired ? " [PIN]" : ""
+                    let display = "\(share.name) on \(peer.hostName) (\(badge)\(lock))"
+                    let relEncoded = "\(peer.addr)|\(peer.hostName)|\(share.shareId)|\(share.name)"
+                    let url = URL(string: "lan://\(peer.addr)/\(share.shareId)") ?? URL(fileURLWithPath: "/")
+                    entries.append(FileEntry(
+                        name: display,
+                        ext: "",
+                        relPath: relEncoded,
+                        size: 0,
+                        modifiedAt: 0,
+                        createdAt: 0,
+                        flags: [.dir],
+                        fullURL: url
+                    ))
+                }
+            }
+            applyScannedSnapshot(DirSnapshot(entries: entries), error: nil, tabID: tabID, gen: gen)
+        case .lanShare(let addr, let hostName, let shareId, let shareName, let relPath):
+            syncUIStateFromActiveTab()
+            let pin = ExplorerAppState.shared.cachedPin(addr: addr, shareId: shareId)
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                do {
+                    let res = try LanShare.listDir(addr: addr, shareId: shareId, relPath: relPath, pin: pin)
+                    let fileEntries = res.entries.map { $0.toFileEntry(addr: addr, shareId: shareId, relDir: relPath) }
+                    DispatchQueue.main.async {
+                        guard let self = self else { return }
+                        if let idx = self.tabs.firstIndex(where: { $0.id == tabID }), self.tabs[idx].generation == gen {
+                            self.tabs[idx].lanWritable = res.writable
+                        }
+                        self.applyScannedSnapshot(DirSnapshot(entries: fileEntries), error: nil, tabID: tabID, gen: gen)
+                    }
+                } catch let lanErr as LanError {
+                    DispatchQueue.main.async {
+                        guard let self = self else { return }
+                        guard let idx = self.tabs.firstIndex(where: { $0.id == tabID }), self.tabs[idx].generation == gen else { return }
+                        if lanErr == .pinRequired || lanErr == .invalidPin {
+                            let msg = lanErr == .invalidPin
+                                ? "Incorrect PIN. Try again for '\(shareName)' on \(hostName):"
+                                : "Enter the PIN for '\(shareName)' on \(hostName):"
+                            if let newPin = LanDialogs.promptPin(shareName: shareName, hostName: hostName, message: msg) {
+                                ExplorerAppState.shared.setCachedPin(newPin, addr: addr, shareId: shareId)
+                                self.reloadActiveTab(resetScroll: false)
+                                return
+                            }
+                        }
+                        self.applyScannedSnapshot(DirSnapshot(), error: lanErr.localizedDescription, tabID: tabID, gen: gen)
+                    }
+                } catch {
+                    DispatchQueue.main.async {
+                        self?.applyScannedSnapshot(DirSnapshot(), error: error.localizedDescription, tabID: tabID, gen: gen)
+                    }
                 }
             }
         case .path(let url):
@@ -830,6 +1029,32 @@ final class ExplorerWindowController: NSWindowController,
 
         switch action {
         case .newFolder:
+            if case .lanShare(let addr, _, let shareId, _, let relPath) = tab.location {
+                guard tab.lanWritable else { return }
+                let pin = ExplorerAppState.shared.cachedPin(addr: addr, shareId: shareId)
+                let alert = NSAlert()
+                alert.messageText = "New Remote Folder"
+                alert.informativeText = "Enter folder name:"
+                alert.addButton(withTitle: "Create")
+                alert.addButton(withTitle: "Cancel")
+                let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+                field.stringValue = "New folder"
+                alert.accessoryView = field
+                alert.window.initialFirstResponder = field
+                guard alert.runModal() == .alertFirstButtonReturn else { return }
+                let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty else { return }
+                let targetRel = LanShare.joinRelPath(relPath, name)
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    do {
+                        try LanShare.createDir(addr: addr, shareId: shareId, relPath: targetRel, pin: pin)
+                        DispatchQueue.main.async { self?.reloadActiveTab(resetScroll: false) }
+                    } catch {
+                        DispatchQueue.main.async { self?.showError(error) }
+                    }
+                }
+                return
+            }
             guard case .path(let dir) = tab.location else { return }
             do {
                 let url = try FileOps.createNewFolder(in: dir)
@@ -861,6 +1086,10 @@ final class ExplorerWindowController: NSWindowController,
             syncUIStateFromActiveTab()
 
         case .copy:
+            if case .lanShare = tab.location {
+                downloadSelectedRemoteItems()
+                return
+            }
             let urls = activeSelectedEntries().map { $0.fullURL }
             guard !urls.isEmpty else { return }
             let pb = NSPasteboard.general
@@ -870,6 +1099,23 @@ final class ExplorerWindowController: NSWindowController,
             syncUIStateFromActiveTab()
 
         case .paste:
+            if case .lanShare(let addr, _, let shareId, _, let relPath) = tab.location {
+                guard tab.lanWritable else { return }
+                let urls = ExplorerAppState.shared.pasteboardFileURLs()
+                guard !urls.isEmpty else { return }
+                let pin = ExplorerAppState.shared.cachedPin(addr: addr, shareId: shareId)
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    do {
+                        for localURL in urls {
+                            try LanShare.uploadPathRecursive(addr: addr, shareId: shareId, destRelDir: relPath, pin: pin, localURL: localURL)
+                        }
+                        DispatchQueue.main.async { self?.reloadActiveTab(resetScroll: false) }
+                    } catch {
+                        DispatchQueue.main.async { self?.showError(error) }
+                    }
+                }
+                return
+            }
             guard case .path(let destDir) = tab.location else { return }
             let urls = ExplorerAppState.shared.pasteboardFileURLs()
             guard !urls.isEmpty else { return }
@@ -896,6 +1142,31 @@ final class ExplorerWindowController: NSWindowController,
             viewport.beginInlineRenameForSelection()
 
         case .delete(let permanent):
+            if case .lanShare(let addr, _, let shareId, _, _) = tab.location {
+                guard tab.lanWritable else { return }
+                let entries = activeSelectedEntries()
+                guard !entries.isEmpty else { return }
+                let alert = NSAlert()
+                alert.messageText = "Delete Remote Item(s)?"
+                alert.informativeText = "Are you sure you want to permanently delete \(entries.count) item(s) from the remote share? This cannot be undone."
+                alert.alertStyle = .warning
+                alert.addButton(withTitle: "Delete")
+                alert.addButton(withTitle: "Cancel")
+                guard alert.runModal() == .alertFirstButtonReturn else { return }
+                let pin = ExplorerAppState.shared.cachedPin(addr: addr, shareId: shareId)
+                let relPaths = entries.map { $0.relPath }
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    do {
+                        for rel in relPaths {
+                            try LanShare.delete(addr: addr, shareId: shareId, relPath: rel, pin: pin)
+                        }
+                        DispatchQueue.main.async { self?.reloadActiveTab(resetScroll: false) }
+                    } catch {
+                        DispatchQueue.main.async { self?.showError(error) }
+                    }
+                }
+                return
+            }
             let urls = activeSelectedEntries().map { $0.fullURL }
             guard !urls.isEmpty else { return }
             let effectivePerm = permanent || (tab.location == .recycleBin)
@@ -1006,7 +1277,173 @@ final class ExplorerWindowController: NSWindowController,
 
         case .reportBug:
             openBugReporter()
+
+        // MARK: - LAN Sharing Commands
+        case .shareFolder(let writable, let withPin):
+            guard case .path(let dir) = tab.location, let svc = ExplorerAppState.shared.lanService else { return }
+            let pin = withPin ? LanShare.generateSixDigitPin() : nil
+            let cfg = svc.upsertShare(path: dir.path, writable: writable, pin: pin)
+            ExplorerAppState.shared.persistLanSharesFromService()
+            let uri = svc.shareLanURI(shareId: cfg.shareId)
+            if let p = cfg.pin {
+                LanDialogs.showInfo(title: "Folder Shared", message: "'\(cfg.name)' is now shared.\nAddress: \(uri)\nPIN: \(p)")
+            } else {
+                LanDialogs.showInfo(title: "Folder Shared", message: "'\(cfg.name)' is now shared.\nAddress: \(uri)")
+            }
+
+        case .shareFolderDialog:
+            guard case .path(let dir) = tab.location, let svc = ExplorerAppState.shared.lanService else { return }
+            let existing = svc.findShare(byPath: dir.path)
+            if let result = LanDialogs.promptShareFolder(folderURL: dir, existing: existing, localAddr: svc.localAddrDisplay()) {
+                _ = svc.upsertShare(path: dir.path, name: result.name, writable: result.writable, pin: result.pin)
+                ExplorerAppState.shared.persistLanSharesFromService()
+            }
+
+        case .manageShares:
+            showManageSharesDialog()
+
+        case .toggleShareWritable:
+            guard case .path(let dir) = tab.location,
+                  let svc = ExplorerAppState.shared.lanService,
+                  let existing = svc.findShare(byPath: dir.path) else { return }
+            _ = svc.upsertShare(path: existing.path, name: existing.name, writable: !existing.writable, pin: existing.pin)
+            ExplorerAppState.shared.persistLanSharesFromService()
+
+        case .rotateSharePin:
+            guard case .path(let dir) = tab.location,
+                  let svc = ExplorerAppState.shared.lanService,
+                  let existing = svc.findShare(byPath: dir.path) else { return }
+            let newPin = LanShare.generateSixDigitPin()
+            _ = svc.upsertShare(path: existing.path, name: existing.name, writable: existing.writable, pin: newPin)
+            ExplorerAppState.shared.persistLanSharesFromService()
+            LanDialogs.showInfo(title: "PIN Updated", message: "New PIN for '\(existing.name)': \(newPin)")
+
+        case .clearSharePin:
+            guard case .path(let dir) = tab.location,
+                  let svc = ExplorerAppState.shared.lanService,
+                  let existing = svc.findShare(byPath: dir.path) else { return }
+            _ = svc.upsertShare(path: existing.path, name: existing.name, writable: existing.writable, pin: nil)
+            ExplorerAppState.shared.persistLanSharesFromService()
+
+        case .copyShareAddress:
+            guard let svc = ExplorerAppState.shared.lanService else { return }
+            let uri: String?
+            if case .path(let dir) = tab.location, let existing = svc.findShare(byPath: dir.path) {
+                uri = svc.shareLanURI(shareId: existing.shareId)
+            } else {
+                uri = tab.location.lanURI
+            }
+            if let u = uri {
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                pb.setString(u, forType: .string)
+            }
+
+        case .stopSharingFolder:
+            guard case .path(let dir) = tab.location, let svc = ExplorerAppState.shared.lanService else { return }
+            svc.removeShare(byPath: dir.path)
+            ExplorerAppState.shared.persistLanSharesFromService()
+
+        case .connectLanPeer:
+            guard let addrInput = LanDialogs.promptConnectByIP() else { return }
+            guard let svc = ExplorerAppState.shared.lanService else { return }
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                do {
+                    let peer = try svc.connectManualPeer(addrInput)
+                    DispatchQueue.main.async {
+                        self?.navigate(to: .network)
+                        if peer.shares.isEmpty {
+                            LanDialogs.showInfo(title: "Connected", message: "Connected to \(peer.hostName) (\(peer.addr)), but no folders are currently shared.")
+                        }
+                    }
+                } catch {
+                    DispatchQueue.main.async {
+                        LanDialogs.showInfo(title: "Connection Failed", message: error.localizedDescription, isError: true)
+                    }
+                }
+            }
+
+        case .openNetworkView:
+            navigate(to: .network)
+
+        case .downloadRemoteSelected:
+            downloadSelectedRemoteItems()
+
+        case .enterSharePin:
+            guard case .lanShare(let addr, let hostName, let shareId, let shareName, _) = tab.location else { return }
+            if let newPin = LanDialogs.promptPin(shareName: shareName, hostName: hostName) {
+                ExplorerAppState.shared.setCachedPin(newPin, addr: addr, shareId: shareId)
+                reloadActiveTab(resetScroll: false)
+            }
+
+        // MARK: - Updater Commands
+        case .checkForUpdates:
+            ExplorerAppState.shared.checkForUpdates(silentIfUpToDate: false)
+
+        case .toggleCheckUpdatesOnStartup:
+            ExplorerAppState.shared.config.checkUpdatesOnStartup.toggle()
+            ExplorerAppState.shared.saveConfig()
+            ExplorerAppState.shared.syncConfigAcrossWindows()
         }
+    }
+
+    private func downloadSelectedRemoteItems() {
+        guard activeTabIndex >= 0 && activeTabIndex < tabs.count else { return }
+        guard case .lanShare(let addr, _, let shareId, _, _) = tabs[activeTabIndex].location else { return }
+        let entries = activeSelectedEntries().filter { !$0.isDir }
+        guard !entries.isEmpty else {
+            LanDialogs.showInfo(title: "Download", message: "Select one or more files to download to ~/Downloads.")
+            return
+        }
+        let pin = ExplorerAppState.shared.cachedPin(addr: addr, shareId: shareId)
+        let downloadsDir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Downloads", isDirectory: true)
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                for entry in entries {
+                    let dest = downloadsDir.appendingPathComponent(entry.name)
+                    _ = try LanShare.downloadFile(addr: addr, shareId: shareId, relPath: entry.relPath, pin: pin, destURL: dest)
+                }
+                DispatchQueue.main.async {
+                    LanDialogs.showInfo(title: "Download Complete", message: "Downloaded \(entries.count) file(s) to \(downloadsDir.path).")
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    LanDialogs.showInfo(title: "Download Failed", message: error.localizedDescription, isError: true)
+                }
+            }
+        }
+    }
+
+    private func showManageSharesDialog() {
+        guard let svc = ExplorerAppState.shared.lanService else { return }
+        LanDialogs.promptManageShares(
+            shares: svc.localShares(),
+            localAddr: svc.localAddrDisplay(),
+            onCopyAddress: { cfg in
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                pb.setString(svc.shareLanURI(shareId: cfg.shareId), forType: .string)
+            },
+            onToggleWritable: { cfg in
+                _ = svc.upsertShare(path: cfg.path, name: cfg.name, writable: !cfg.writable, pin: cfg.pin)
+                ExplorerAppState.shared.persistLanSharesFromService()
+            },
+            onRotatePin: { cfg in
+                let newPin = LanShare.generateSixDigitPin()
+                _ = svc.upsertShare(path: cfg.path, name: cfg.name, writable: cfg.writable, pin: newPin)
+                ExplorerAppState.shared.persistLanSharesFromService()
+                LanDialogs.showInfo(title: "PIN Generated", message: "PIN for '\(cfg.name)': \(newPin)")
+            },
+            onClearPin: { cfg in
+                _ = svc.upsertShare(path: cfg.path, name: cfg.name, writable: cfg.writable, pin: nil)
+                ExplorerAppState.shared.persistLanSharesFromService()
+            },
+            onRemove: { cfg in
+                svc.removeShare(byId: cfg.shareId)
+                ExplorerAppState.shared.persistLanSharesFromService()
+            }
+        )
     }
 
     private func persistActiveFolderPrefs() {
@@ -1175,6 +1612,31 @@ final class ExplorerWindowController: NSWindowController,
         }
         if lower == "trash" || lower == "recycle bin" {
             navigate(to: .recycleBin)
+            return
+        }
+        if lower == "network" {
+            navigate(to: .network)
+            return
+        }
+        if lower.hasPrefix("lan://") {
+            let afterScheme = String(trimmed.dropFirst("lan://".count))
+            let parts = afterScheme.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+            guard let hostPart = parts.first, !hostPart.isEmpty else {
+                navigate(to: .network)
+                return
+            }
+            if parts.count >= 2 {
+                let addr = (try? LanShare.normalizeManualAddr(hostPart)) ?? "\(hostPart):\(LanShare.defaultTcpPort)"
+                let shareId = parts[1]
+                let relPath = parts.count > 2 ? parts.dropFirst(2).joined(separator: "/") : ""
+                navigate(to: .lanShare(addr: addr, hostName: hostPart, shareId: shareId, shareName: shareId, relPath: relPath))
+            } else if let svc = ExplorerAppState.shared.lanService {
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    if let _ = try? svc.connectManualPeer(trimmed) {
+                        DispatchQueue.main.async { self?.navigate(to: .network) }
+                    }
+                }
+            }
             return
         }
         let expanded = (trimmed as NSString).expandingTildeInPath
@@ -1348,6 +1810,23 @@ final class ExplorerWindowController: NSWindowController,
     }
 
     func fileViewport(_ view: FileViewportView, didActivateEntry entry: FileEntry) {
+        guard activeTabIndex >= 0 && activeTabIndex < tabs.count else { return }
+        let loc = tabs[activeTabIndex].location
+        if loc == .network {
+            let parts = entry.relPath.split(separator: "|", maxSplits: 3, omittingEmptySubsequences: false).map(String.init)
+            if parts.count == 4 {
+                navigate(to: .lanShare(addr: parts[0], hostName: parts[1], shareId: parts[2], shareName: parts[3], relPath: ""))
+            }
+            return
+        }
+        if case .lanShare(let addr, let hostName, let shareId, let shareName, _) = loc {
+            if entry.isDir {
+                navigate(to: .lanShare(addr: addr, hostName: hostName, shareId: shareId, shareName: shareName, relPath: entry.relPath))
+            } else {
+                downloadSelectedRemoteItems()
+            }
+            return
+        }
         if entry.isDir {
             navigate(to: .path(entry.fullURL))
         } else if !NSWorkspace.shared.open(entry.fullURL) {
@@ -1365,6 +1844,19 @@ final class ExplorerWindowController: NSWindowController,
 
     func fileViewport(_ view: FileViewportView, didRequestRename entry: FileEntry, to newName: String) {
         guard activeTabIndex >= 0 && activeTabIndex < tabs.count else { return }
+        if case .lanShare(let addr, _, let shareId, _, _) = tabs[activeTabIndex].location {
+            guard tabs[activeTabIndex].lanWritable else { return }
+            let pin = ExplorerAppState.shared.cachedPin(addr: addr, shareId: shareId)
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                do {
+                    try LanShare.rename(addr: addr, shareId: shareId, relPath: entry.relPath, newName: newName, pin: pin)
+                    DispatchQueue.main.async { self?.reloadActiveTab(resetScroll: false) }
+                } catch {
+                    DispatchQueue.main.async { self?.showError(error) }
+                }
+            }
+            return
+        }
         do {
             let dest = try FileOps.renameItem(at: entry.fullURL, to: newName)
             tabs[activeTabIndex].pendingSelectNames = [dest.lastPathComponent]

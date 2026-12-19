@@ -50,6 +50,23 @@ cargo build --release --bin rust-explorer
 cargo build --release --features installer --bin rust-explorer-setup
 ```
 
+## macOS Port (`Mac Explorer` v0.3.0)
+
+A native Swift 6 / AppKit port lives in [`macos/`](macos/) (macOS 14.0+), featuring:
+
+- **Native macOS UI:** Multi-tab window with detachable tabs, navigation tree, breadcrumbs, Quick Look, details pane, natural sorting, 7 view modes, and parallel recursive search.
+- **LAN Folder Sharing (v0.2.0 parity):** Wire-compatible with Windows `rust-explorer` over UDP multicast discovery (`239.255.77.88:45777`) and TCP framed JSON + binary streams (`45778`), with Read-only / Read-Write permissions, optional 6-digit PIN protection, jailed path security, and manual connect by IP (`lan://<ip>:45778/<share_id>`).
+- **In-App Updater (v0.3.0 parity):** HTTPS-only GitHub Releases checker (`...` menu -> `Check for Updates...` and optional startup auto-check) that prefers `Mac Explorer Installer.pkg` (`xar!` verified) or falls back to `mac-explorer-setup` (Mach-O verified).
+- **Installers:** Build both `Mac Explorer Installer.pkg` and the standalone `mac-explorer-setup` binary via `macos/installer/build_installer.sh`.
+
+```bash
+cd macos
+swift run MacExplorerSelfTest
+swift build -c release
+./package_app.sh
+./installer/build_installer.sh
+```
+
 ## Disclaimer
 
 Built with Google Antigravity (Gemini 4 Hydrogen).

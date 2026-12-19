@@ -29,15 +29,22 @@
 </style>
 </head>
 <body>
-  <h1>Mac Explorer &mdash; Release Notes</h1>
+  <h1>Mac Explorer 0.3.0 &mdash; Release Notes</h1>
   <p><strong>System Requirements:</strong> macOS 14.0 or later (native host architecture).</p>
 
   <h2>Key Features</h2>
   <ul>
-    <li>Native AppKit file explorer with Home, This Mac, Trash, and folder views</li>
+    <li>Native AppKit file explorer with Home, This Mac, Network, Trash, and folder views</li>
     <li>7 view modes (Details, List, Tiles, and Small/Medium/Large/Extra Large icons) with per-folder preferences</li>
     <li>Drag-and-drop, inline rename, cut/copy/paste, Quick Look preview, and directory watcher auto-refresh</li>
     <li>Parallel recursive search with <code>ext:</code>, <code>kind:</code>, <code>size:</code>, and glob filters</li>
+  </ul>
+
+  <h2>LAN Folder Sharing &amp; In-App Updater (v0.3.0)</h2>
+  <ul>
+    <li>Peer-to-peer LAN folder sharing wire-compatible with Windows Rust Explorer (UDP multicast <code>239.255.77.88:45777</code> &amp; TCP framed JSON <code>45778</code>)</li>
+    <li>Per-share Read-only / Read-Write permissions, optional 6-digit PIN protection, and manual connect by IP</li>
+    <li>In-app GitHub Releases updater with HTTPS-only checks, SHA/magic-byte verification, and optional auto-check on startup</li>
   </ul>
 
   <h2>Built-in Bug Reporter</h2>

@@ -21,6 +21,22 @@ enum ExplorerCommandAction {
     case toggleShowExtensions
     case openTerminal
     case reportBug
+    // LAN Sharing
+    case shareFolder(writable: Bool, withPin: Bool)
+    case shareFolderDialog
+    case manageShares
+    case toggleShareWritable
+    case rotateSharePin
+    case clearSharePin
+    case copyShareAddress
+    case stopSharingFolder
+    case connectLanPeer
+    case openNetworkView
+    case downloadRemoteSelected
+    case enterSharePin
+    // Updater
+    case checkForUpdates
+    case toggleCheckUpdatesOnStartup
 }
 
 protocol CommandBarDelegate: AnyObject {
@@ -40,6 +56,9 @@ final class CommandBarView: NSView {
     var currentSortOrder: SortOrder = .ascending { didSet { needsDisplay = true } }
     var showHidden: Bool = false
     var showExtensions: Bool = true
+    var lanWritable: Bool = false { didSet { needsDisplay = true } }
+    var checkUpdatesOnStartup: Bool = true
+    var currentShare: SharedFolderConfig? = nil
 
     private enum BtnKind {
         case newMenu
@@ -50,6 +69,7 @@ final class CommandBarView: NSView {
         case delete
         case restore
         case emptyTrash
+        case shareMenu
         case sortMenu
         case viewMenu
         case moreMenu
@@ -85,7 +105,10 @@ final class CommandBarView: NSView {
         separators.removeAll()
         let isPath: Bool
         if case .path = location { isPath = true } else { isPath = false }
+        let isLanShare: Bool
+        if case .lanShare = location { isLanShare = true } else { isLanShare = false }
         let isTrash = (location == .recycleBin)
+        let canWrite = isPath || (isLanShare && lanWritable)
 
         var x: CGFloat = 10
         let y: CGFloat = 7
@@ -101,13 +124,15 @@ final class CommandBarView: NSView {
         }
 
         if !isTrash {
-            add(72, .newMenu, "plus.circle", "New ▾", enabled: isPath)
+            add(72, .newMenu, "plus.circle", "New ▾", enabled: canWrite)
             sep()
             add(36, .cut, "scissors", "", enabled: isPath && selectionCount > 0)
-            add(36, .copy, "doc.on.doc", "", enabled: isPath && selectionCount > 0)
-            add(36, .paste, "doc.on.clipboard", "", enabled: isPath && canPaste)
-            add(36, .rename, "pencil", "", enabled: isPath && selectionCount == 1)
-            add(36, .delete, "trash", "", enabled: isPath && selectionCount > 0)
+            add(36, .copy, "doc.on.doc", "", enabled: (isPath || isLanShare) && selectionCount > 0)
+            add(36, .paste, "doc.on.clipboard", "", enabled: canWrite && canPaste)
+            add(36, .rename, "pencil", "", enabled: canWrite && selectionCount == 1)
+            add(36, .delete, "trash", "", enabled: canWrite && selectionCount > 0)
+            sep()
+            add(82, .shareMenu, "square.and.arrow.up", "Share ▾", enabled: true)
         } else {
             add(82, .restore, "arrow.uturn.backward", "Restore", enabled: selectionCount > 0)
             add(78, .emptyTrash, "trash.slash", "Empty", enabled: itemCount > 0)
@@ -196,6 +221,7 @@ final class CommandBarView: NSView {
             delegate?.commandBar(self, didTrigger: .delete(permanent: perm))
         case .restore: delegate?.commandBar(self, didTrigger: .restore)
         case .emptyTrash: delegate?.commandBar(self, didTrigger: .emptyTrash)
+        case .shareMenu: showShareMenu(at: NSPoint(x: b.rect.minX, y: b.rect.maxY + 2))
         case .sortMenu: showSortMenu(at: NSPoint(x: b.rect.minX, y: b.rect.maxY + 2))
         case .viewMenu: showViewMenu(at: NSPoint(x: b.rect.minX, y: b.rect.maxY + 2))
         case .moreMenu: showMoreMenu(at: NSPoint(x: b.rect.minX, y: b.rect.maxY + 2))
@@ -239,6 +265,58 @@ final class CommandBarView: NSView {
         menu.popUp(positioning: nil, at: pt, in: self)
     }
 
+    private func showShareMenu(at pt: NSPoint) {
+        let menu = NSMenu()
+        switch location {
+        case .path:
+            if let cfg = currentShare {
+                menu.addItem(withTitle: "Copy share address", action: #selector(onCopyShareAddr), keyEquivalent: "").target = self
+                menu.addItem(.separator())
+                let rw = menu.addItem(withTitle: "Allow editing (Read-Write)", action: #selector(onToggleShareWritable), keyEquivalent: "")
+                rw.target = self
+                rw.state = cfg.writable ? .on : .off
+                let pinTitle = (cfg.pin?.isEmpty == false) ? "PIN: \(cfg.pin!) (Rotate PIN)" : "Set 6-digit PIN"
+                let pinItem = menu.addItem(withTitle: pinTitle, action: #selector(onRotateSharePin), keyEquivalent: "")
+                pinItem.target = self
+                pinItem.state = cfg.hasPin ? .on : .off
+                if cfg.hasPin {
+                    menu.addItem(withTitle: "Remove PIN", action: #selector(onClearSharePin), keyEquivalent: "").target = self
+                }
+                menu.addItem(withTitle: "Edit share settings...", action: #selector(onShareFolderDialog), keyEquivalent: "").target = self
+                menu.addItem(.separator())
+                menu.addItem(withTitle: "Stop sharing folder", action: #selector(onStopSharing), keyEquivalent: "").target = self
+                menu.addItem(.separator())
+                menu.addItem(withTitle: "Manage shared folders...", action: #selector(onManageShares), keyEquivalent: "").target = self
+                menu.addItem(withTitle: "Connect to PC/Mac by IP...", action: #selector(onConnectLanPeer), keyEquivalent: "").target = self
+            } else {
+                menu.addItem(withTitle: "Share folder (Read-only)", action: #selector(onShareRO), keyEquivalent: "").target = self
+                menu.addItem(withTitle: "Share folder (Read-Write)", action: #selector(onShareRW), keyEquivalent: "").target = self
+                menu.addItem(withTitle: "Share with 6-digit PIN", action: #selector(onShareWithPin), keyEquivalent: "").target = self
+                menu.addItem(withTitle: "Share folder options...", action: #selector(onShareFolderDialog), keyEquivalent: "").target = self
+                menu.addItem(.separator())
+                menu.addItem(withTitle: "Manage shared folders...", action: #selector(onManageShares), keyEquivalent: "").target = self
+                menu.addItem(withTitle: "Connect to PC/Mac by IP...", action: #selector(onConnectLanPeer), keyEquivalent: "").target = self
+                menu.addItem(withTitle: "Open Network view", action: #selector(onOpenNetworkView), keyEquivalent: "").target = self
+            }
+        case .lanShare:
+            let dl = menu.addItem(withTitle: "Download to Downloads", action: #selector(onDownloadRemote), keyEquivalent: "")
+            dl.target = self
+            dl.isEnabled = selectionCount > 0
+            menu.addItem(withTitle: "Copy share address", action: #selector(onCopyShareAddr), keyEquivalent: "").target = self
+            menu.addItem(.separator())
+            menu.addItem(withTitle: "Enter / change PIN...", action: #selector(onEnterSharePin), keyEquivalent: "").target = self
+            menu.addItem(.separator())
+            let modeItem = menu.addItem(withTitle: lanWritable ? "Mode: Read-Write" : "Mode: Read-only", action: nil, keyEquivalent: "")
+            modeItem.isEnabled = false
+            modeItem.state = lanWritable ? .on : .off
+        default:
+            menu.addItem(withTitle: "Connect to PC/Mac by IP...", action: #selector(onConnectLanPeer), keyEquivalent: "").target = self
+            menu.addItem(withTitle: "Manage shared folders...", action: #selector(onManageShares), keyEquivalent: "").target = self
+            menu.addItem(withTitle: "Open Network view", action: #selector(onOpenNetworkView), keyEquivalent: "").target = self
+        }
+        menu.popUp(positioning: nil, at: pt, in: self)
+    }
+
     private func showMoreMenu(at pt: NSPoint) {
         let menu = NSMenu()
         menu.addItem(withTitle: "Select all", action: #selector(onSelectAll), keyEquivalent: "").target = self
@@ -252,6 +330,11 @@ final class CommandBarView: NSView {
         ext.state = showExtensions ? .on : .off
         menu.addItem(.separator())
         menu.addItem(withTitle: "Open in Terminal", action: #selector(onOpenTerminal), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Check for Updates...", action: #selector(onCheckUpdates), keyEquivalent: "").target = self
+        let autoChk = menu.addItem(withTitle: "Auto-Check for Updates", action: #selector(onToggleAutoUpdate), keyEquivalent: "")
+        autoChk.target = self
+        autoChk.state = checkUpdatesOnStartup ? .on : .off
         menu.addItem(.separator())
         menu.addItem(withTitle: "Report a Bug...", action: #selector(onReportBug), keyEquivalent: "").target = self
         menu.popUp(positioning: nil, at: pt, in: self)
@@ -274,4 +357,20 @@ final class CommandBarView: NSView {
     @objc private func onToggleExt() { delegate?.commandBar(self, didTrigger: .toggleShowExtensions) }
     @objc private func onOpenTerminal() { delegate?.commandBar(self, didTrigger: .openTerminal) }
     @objc private func onReportBug() { delegate?.commandBar(self, didTrigger: .reportBug) }
+    @objc private func onShareRO() { delegate?.commandBar(self, didTrigger: .shareFolder(writable: false, withPin: false)) }
+    @objc private func onShareRW() { delegate?.commandBar(self, didTrigger: .shareFolder(writable: true, withPin: false)) }
+    @objc private func onShareWithPin() { delegate?.commandBar(self, didTrigger: .shareFolder(writable: true, withPin: true)) }
+    @objc private func onShareFolderDialog() { delegate?.commandBar(self, didTrigger: .shareFolderDialog) }
+    @objc private func onManageShares() { delegate?.commandBar(self, didTrigger: .manageShares) }
+    @objc private func onToggleShareWritable() { delegate?.commandBar(self, didTrigger: .toggleShareWritable) }
+    @objc private func onRotateSharePin() { delegate?.commandBar(self, didTrigger: .rotateSharePin) }
+    @objc private func onClearSharePin() { delegate?.commandBar(self, didTrigger: .clearSharePin) }
+    @objc private func onCopyShareAddr() { delegate?.commandBar(self, didTrigger: .copyShareAddress) }
+    @objc private func onStopSharing() { delegate?.commandBar(self, didTrigger: .stopSharingFolder) }
+    @objc private func onConnectLanPeer() { delegate?.commandBar(self, didTrigger: .connectLanPeer) }
+    @objc private func onOpenNetworkView() { delegate?.commandBar(self, didTrigger: .openNetworkView) }
+    @objc private func onDownloadRemote() { delegate?.commandBar(self, didTrigger: .downloadRemoteSelected) }
+    @objc private func onEnterSharePin() { delegate?.commandBar(self, didTrigger: .enterSharePin) }
+    @objc private func onCheckUpdates() { delegate?.commandBar(self, didTrigger: .checkForUpdates) }
+    @objc private func onToggleAutoUpdate() { delegate?.commandBar(self, didTrigger: .toggleCheckUpdatesOnStartup) }
 }

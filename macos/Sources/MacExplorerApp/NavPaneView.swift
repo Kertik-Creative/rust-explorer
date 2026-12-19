@@ -13,6 +13,7 @@ final class NavPaneView: NSView {
     var activeLocation: Location = .home { didSet { needsDisplay = true } }
     var volumes: [VolumeInfo] = [] { didSet { rebuildTree() } }
     var pinnedFolders: [URL] = [] { didSet { rebuildTree() } }
+    var lanPeers: [DiscoveredPeer] = [] { didSet { rebuildTree() } }
 
     private final class TreeNode {
         let id: String
@@ -139,7 +140,43 @@ final class NavPaneView: NSView {
         if FileManager.default.fileExists(atPath: icloud.path) {
             list.append(makeExpandableNode(id: "root:icloud", title: "iCloud Drive", symbol: "icloud", location: .path(icloud), depth: 0))
         }
+        let netNode = TreeNode(id: "root:network", title: "Network", symbol: "network", location: .network, depth: 0, expanded: true, childrenLoaded: true)
+        for peer in lanPeers {
+            let peerNode = TreeNode(
+                id: "peer:\(peer.peerId)",
+                title: peer.hostName,
+                symbol: "desktopcomputer",
+                location: .network,
+                depth: 1,
+                expanded: !peer.shares.isEmpty,
+                childrenLoaded: true
+            )
+            for share in peer.shares {
+                let badge = share.writable ? "RW" : "RO"
+                let lock = share.pinRequired ? " [PIN]" : ""
+                let label = "\(share.name) (\(badge)\(lock))"
+                let loc = Location.lanShare(
+                    addr: peer.addr,
+                    hostName: peer.hostName,
+                    shareId: share.shareId,
+                    shareName: share.name,
+                    relPath: ""
+                )
+                peerNode.children.append(TreeNode(
+                    id: "share:\(peer.peerId):\(share.shareId)",
+                    title: label,
+                    symbol: "externaldrive.connected.to.line.below",
+                    location: loc,
+                    depth: 2,
+                    expanded: false,
+                    childrenLoaded: true
+                ))
+            }
+            netNode.children.append(peerNode)
+        }
+
         list.append(pcNode)
+        list.append(netNode)
         list.append(TreeNode(id: "root:trash", title: "Trash", symbol: "trash", location: .recycleBin, depth: 0))
 
         self.roots = list

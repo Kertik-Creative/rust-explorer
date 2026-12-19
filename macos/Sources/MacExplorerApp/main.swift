@@ -22,10 +22,17 @@ final class ExplorerAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             }
             server.start()
             self.ipcServer = server
+            ExplorerAppState.shared.startLanService()
         }
 
         _ = ExplorerAppState.shared.openWindow(initialLocation: initialLocation)
         NSApp.activate(ignoringOtherApps: true)
+
+        if smokeExitMs == nil && ExplorerAppState.shared.config.checkUpdatesOnStartup {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                ExplorerAppState.shared.checkForUpdates(silentIfUpToDate: true)
+            }
+        }
 
         if let ms = smokeExitMs {
             DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(max(10, ms))) {
@@ -39,6 +46,7 @@ final class ExplorerAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        ExplorerAppState.shared.stopLanService()
         ipcServer?.stop()
         ipcServer = nil
     }
@@ -55,7 +63,9 @@ final class ExplorerAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         switch menuItem.action {
-        case #selector(menuNewWindow(_:)), #selector(menuReportBug(_:)):
+        case #selector(menuNewWindow(_:)),
+             #selector(menuReportBug(_:)),
+             #selector(menuCheckForUpdates(_:)):
             return true
         case #selector(menuCloseTab(_:)):
             return NSApp.keyWindow != nil
@@ -162,6 +172,10 @@ final class ExplorerAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         ExplorerAppState.shared.openBugReporter(from: activeWC)
     }
 
+    @objc private func menuCheckForUpdates(_ sender: Any?) {
+        ExplorerAppState.shared.checkForUpdates(silentIfUpToDate: false)
+    }
+
     // MARK: - Main Menu Construction
 
     private func buildMainMenu() -> NSMenu {
@@ -171,6 +185,7 @@ final class ExplorerAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         let appItem = NSMenuItem()
         let appMenu = NSMenu(title: "MacExplorer")
         appMenu.addItem(withTitle: "About MacExplorer", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(makeItem("Check for Updates...", action: #selector(menuCheckForUpdates(_:)), key: "", mods: []))
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Quit MacExplorer", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
@@ -240,6 +255,8 @@ final class ExplorerAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         // Help menu
         let helpItem = NSMenuItem()
         let helpMenu = NSMenu(title: "Help")
+        helpMenu.addItem(makeItem("Check for Updates...", action: #selector(menuCheckForUpdates(_:)), key: "", mods: []))
+        helpMenu.addItem(.separator())
         helpMenu.addItem(makeItem("Report a Bug...", action: #selector(menuReportBug(_:)), key: "b", mods: [.command, .option]))
         helpItem.submenu = helpMenu
         mainMenu.addItem(helpItem)

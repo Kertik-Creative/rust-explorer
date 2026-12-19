@@ -39,7 +39,7 @@ pkgbuild \
     --root "${STAGE_ROOT}" \
     --component-plist "${COMPONENT_PLIST}" \
     --identifier "com.macostools.MacExplorer.pkg" \
-    --version "0.1.0" \
+    --version "0.3.0" \
     --install-location "/Applications" \
     "${COMPONENT_PKG}"
 

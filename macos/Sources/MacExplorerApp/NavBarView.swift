@@ -129,6 +129,23 @@ final class NavBarView: NSView, NSTextFieldDelegate {
             rawItems = [("This Mac", .thisPc)]
         case .recycleBin:
             rawItems = [("Trash", .recycleBin)]
+        case .network:
+            rawItems = [("Network", .network)]
+        case .lanShare(let addr, let hostName, let shareId, let shareName, let relPath):
+            rawItems.append(("Network", .network))
+            rawItems.append((
+                "\(shareName) (\(hostName))",
+                .lanShare(addr: addr, hostName: hostName, shareId: shareId, shareName: shareName, relPath: "")
+            ))
+            var acc = ""
+            for part in relPath.split(whereSeparator: { $0 == "/" || $0 == "\\" }).filter({ !$0.isEmpty }) {
+                if !acc.isEmpty { acc.append("/") }
+                acc.append(contentsOf: part)
+                rawItems.append((
+                    String(part),
+                    .lanShare(addr: addr, hostName: hostName, shareId: shareId, shareName: shareName, relPath: acc)
+                ))
+            }
         case .path(let url):
             rawItems.append(("This Mac", .thisPc))
             rawItems.append(("Macintosh HD", .path(URL(fileURLWithPath: "/"))))

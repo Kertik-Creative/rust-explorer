@@ -365,7 +365,7 @@ runTest("BugReportBuilder.formatMarkdownReport") {
     check(full.contains("# [Performance] Scroll lag in large folder"), "heading includes category and title")
     check(full.contains("**Category:** Performance"), "category line")
     check(full.contains("1. Open folder\n2. Scroll rapidly"), "description included")
-    check(full.contains("Mac Explorer 0.1.0"), "app name and version included")
+    check(full.contains("Mac Explorer 0.3.0"), "app name and version included")
     check(full.contains(ProcessInfo.processInfo.operatingSystemVersionString), "OS version included")
     check(full.contains("**Tab Count:** 3"), "tab count included")
     check(full.contains("**Active View Mode:** Details"), "view mode included")
@@ -471,6 +471,312 @@ runTest("BugReportBuilder path redaction and fence closure") {
             "truncation notice appears after closing fence"
         )
     }
+}
+
+// MARK: - 7. Backward-Compatible Config Tests
+
+runTest("ExplorerConfig backward-compatible decoding") {
+    let oldJSON = """
+    {
+      "showHidden": true,
+      "showExtensions": false,
+      "showDetailsPane": true,
+      "navPaneWidth": 250.0,
+      "detailsPaneWidth": 300.0,
+      "pinnedFolders": ["/tmp"],
+      "folderPrefs": {}
+    }
+    """
+    let data = Data(oldJSON.utf8)
+    let decoded = try JSONDecoder().decode(ExplorerConfig.self, from: data)
+    checkEqual(decoded.showHidden, true, "showHidden decoded")
+    checkEqual(decoded.showExtensions, false, "showExtensions decoded")
+    checkEqual(decoded.sharedFolders, [], "missing shared_folders defaults to empty")
+    checkEqual(decoded.checkUpdatesOnStartup, true, "missing check_updates_on_startup defaults to true")
+
+    let share = SharedFolderConfig(
+        shareId: "abc123",
+        path: "/tmp/shared",
+        name: "Shared",
+        writable: true,
+        pin: "654321"
+    )
+    var cfg = decoded
+    cfg.sharedFolders = [share]
+    cfg.checkUpdatesOnStartup = false
+    let reencoded = try JSONEncoder().encode(cfg)
+    let jsonObj = try JSONSerialization.jsonObject(with: reencoded) as? [String: Any]
+    check(jsonObj?["shared_folders"] != nil, "shared_folders uses snake_case key")
+    checkEqual(jsonObj?["check_updates_on_startup"] as? Bool, false, "check_updates_on_startup uses snake_case key")
+    let roundtrip = try JSONDecoder().decode(ExplorerConfig.self, from: reencoded)
+    checkEqual(roundtrip, cfg, "ExplorerConfig with shared folders roundtrips")
+}
+
+// MARK: - 8. LanShare Unit & Wire Protocol Tests
+
+runTest("LanShare wire JSON encoding/decoding matches Rust serde format") {
+    let encoder = JSONEncoder()
+    let decoder = JSONDecoder()
+
+    let helloData = try encoder.encode(LanRequest.hello)
+    let helloObj = try JSONSerialization.jsonObject(with: helloData) as? [String: Any]
+    checkEqual(helloObj?["op"] as? String, "Hello", "Hello op tag")
+
+    let listReq = LanRequest.listDir(shareId: "s1", relPath: "docs", pin: "123456")
+    let listData = try encoder.encode(listReq)
+    let listObj = try JSONSerialization.jsonObject(with: listData) as? [String: Any]
+    checkEqual(listObj?["op"] as? String, "ListDir", "ListDir op tag")
+    checkEqual(listObj?["share_id"] as? String, "s1", "share_id key")
+    checkEqual(listObj?["rel_path"] as? String, "docs", "rel_path key")
+    checkEqual(listObj?["pin"] as? String, "123456", "pin key")
+    checkEqual(try decoder.decode(LanRequest.self, from: listData), listReq, "ListDir roundtrip")
+
+    let rustRespJSON = """
+    {"status":"Error","code":"PinRequired","message":"A PIN is required."}
+    """
+    let errResp = try decoder.decode(LanResponse.self, from: Data(rustRespJSON.utf8))
+    checkEqual(errResp, .error(code: .pinRequired, message: "A PIN is required."), "Rust Error response decoded")
+
+    let beaconJSON = """
+    {"magic":"rust-explorer-lan-v1","peer_id":"deadbeef","host_name":"WIN-PC","tcp_port":45778,"shares":[{"share_id":"s1","name":"Docs","writable":true,"pin_required":false}]}
+    """
+    let beacon = try decoder.decode(DiscoveryBeacon.self, from: Data(beaconJSON.utf8))
+    checkEqual(beacon.magic, LanShare.magic, "beacon magic matches")
+    checkEqual(beacon.peerId, "deadbeef", "beacon peer_id")
+    checkEqual(beacon.hostName, "WIN-PC", "beacon host_name")
+    checkEqual(beacon.tcpPort, 45778, "beacon tcp_port")
+    checkEqual(beacon.shares.count, 1, "beacon shares count")
+    checkEqual(beacon.shares[0].pinRequired, false, "beacon pin_required")
+}
+
+runTest("LanShare helpers: FILETIME, PIN, constantTimeEqual, normalizeManualAddr, URI, Location") {
+    let sampleUnix: TimeInterval = 1_700_000_000.25
+    let ft = LanShare.unixToFiletime(sampleUnix)
+    let back = LanShare.filetimeToUnix(ft)
+    check(abs(back - sampleUnix) < 0.001, "FILETIME roundtrip within 1ms")
+    checkEqual(LanShare.filetimeToUnix(0), 0, "FILETIME 0 returns 0")
+
+    let pin = LanShare.generateSixDigitPin()
+    checkEqual(pin.count, 6, "PIN length is 6")
+    check(pin.allSatisfy { $0.isASCII && $0.isNumber }, "PIN is numeric digits")
+
+    let hexId = LanShare.generateRandomHexId()
+    checkEqual(hexId.count, 16, "random hex id length is 16")
+
+    check(LanShare.constantTimeEqual("123456", "123456"), "constantTimeEqual matches")
+    check(!LanShare.constantTimeEqual("123456", "123457"), "constantTimeEqual rejects mismatch")
+    check(!LanShare.constantTimeEqual("1234", "123456"), "constantTimeEqual rejects length mismatch")
+
+    checkEqual(try LanShare.normalizeManualAddr("192.168.1.50"), "192.168.1.50:45778", "appends default port")
+    checkEqual(try LanShare.normalizeManualAddr("lan://192.168.1.50:50000/abc/def"), "192.168.1.50:50000", "strips lan:// and path")
+    var threwEmpty = false
+    do { _ = try LanShare.normalizeManualAddr("   ") } catch { threwEmpty = true }
+    check(threwEmpty, "empty address rejected")
+
+    let netLoc = Location.network
+    checkEqual(netLoc.displayName, "Network", "network displayName")
+    checkEqual(netLoc.parent, .home, "network parent is home")
+
+    let shareRoot = Location.lanShare(addr: "10.0.0.2:45778", hostName: "PC", shareId: "s1", shareName: "Docs", relPath: "")
+    checkEqual(shareRoot.parent, .network, "share root parent is network")
+    checkEqual(shareRoot.lanURI, "lan://10.0.0.2:45778/s1", "share root URI")
+    let shareSub = Location.lanShare(addr: "10.0.0.2:45778", hostName: "PC", shareId: "s1", shareName: "Docs", relPath: "a/b")
+    checkEqual(shareSub.displayName, "b", "share subpath displayName")
+    checkEqual(shareSub.parent, .lanShare(addr: "10.0.0.2:45778", hostName: "PC", shareId: "s1", shareName: "Docs", relPath: "a"), "share subpath parent")
+}
+
+runTest("LanShare.resolveJailedPath security guards") {
+    let fm = FileManager.default
+    let tmp = fm.temporaryDirectory.appendingPathComponent("MacExplorerJailTest_\(UUID().uuidString)", isDirectory: true)
+    let root = tmp.appendingPathComponent("share_root", isDirectory: true)
+    let sub = root.appendingPathComponent("docs", isDirectory: true)
+    let outside = tmp.appendingPathComponent("secret.txt")
+    try fm.createDirectory(at: sub, withIntermediateDirectories: true)
+    try Data("ok".utf8).write(to: sub.appendingPathComponent("note.txt"))
+    try Data("secret".utf8).write(to: outside)
+    let symlinkPath = root.appendingPathComponent("escape_link").path
+    try fm.createSymbolicLink(atPath: symlinkPath, withDestinationPath: outside.path)
+    defer { try? fm.removeItem(at: tmp) }
+
+    _ = try LanShare.resolveJailedPath(root: root, relPath: "", mustExist: true)
+    _ = try LanShare.resolveJailedPath(root: root, relPath: "docs/note.txt", mustExist: true)
+    _ = try LanShare.resolveJailedPath(root: root, relPath: "docs/new_file.txt", mustExist: false)
+
+    for bad in ["../secret.txt", "/etc/passwd", "\\Windows\\System32", "C:\\Windows", "docs\0evil", "escape_link", "docs/../note.txt"] {
+        var threwInvalid = false
+        do {
+            _ = try LanShare.resolveJailedPath(root: root, relPath: bad, mustExist: true)
+        } catch LanError.invalidPath {
+            threwInvalid = true
+        }
+        check(threwInvalid, "resolveJailedPath rejects '\(bad)'")
+    }
+
+    var threwNotFound = false
+    do {
+        _ = try LanShare.resolveJailedPath(root: root, relPath: "docs/missing.txt", mustExist: true)
+    } catch LanError.notFound {
+        threwNotFound = true
+    }
+    check(threwNotFound, "missing file throws notFound")
+}
+
+// MARK: - 9. LanShare Localhost TCP Integration Tests
+
+runTest("LanShareService TCP round-trip: RO, PIN, RW CRUD") {
+    let fm = FileManager.default
+    let tmp = fm.temporaryDirectory.appendingPathComponent("MacExplorerLanIntTest_\(UUID().uuidString)", isDirectory: true)
+    let roDir = tmp.appendingPathComponent("ro_share", isDirectory: true)
+    let rwDir = tmp.appendingPathComponent("rw_share", isDirectory: true)
+    let dlDir = tmp.appendingPathComponent("downloads", isDirectory: true)
+    try fm.createDirectory(at: roDir, withIntermediateDirectories: true)
+    try fm.createDirectory(at: rwDir, withIntermediateDirectories: true)
+    try fm.createDirectory(at: dlDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tmp) }
+
+    try Data("hello over lan!".utf8).write(to: roDir.appendingPathComponent("hello.txt"))
+    let uploadSrc = tmp.appendingPathComponent("upload_me.txt")
+    let uploadPayload = Data("uploaded binary payload 0123456789".utf8)
+    try uploadPayload.write(to: uploadSrc)
+
+    let server = try LanShareService.startForTest(
+        tcpPort: 0,
+        enableDiscovery: false,
+        initialShares: [
+            SharedFolderConfig(shareId: "ro1", path: roDir.path, name: "RO", writable: false, pin: nil),
+            SharedFolderConfig(shareId: "rw1", path: rwDir.path, name: "RW", writable: true, pin: "246810")
+        ]
+    )
+    defer { server.shutdown() }
+
+    let addr = server.localAddrDisplay()
+    let peer = try LanShare.hello(addr: addr)
+    checkEqual(peer.shares.count, 2, "hello returns 2 shares")
+
+    // Read-only browse & download
+    let roList = try LanShare.listDir(addr: addr, shareId: "ro1", relPath: "", pin: nil)
+    checkEqual(roList.writable, false, "RO share writable is false")
+    checkEqual(roList.entries.count, 1, "RO share has 1 entry")
+    checkEqual(roList.entries[0].name, "hello.txt", "RO entry name matches")
+
+    let dlPath = dlDir.appendingPathComponent("hello.txt")
+    let dlBytes = try LanShare.downloadFile(addr: addr, shareId: "ro1", relPath: "hello.txt", pin: nil, destURL: dlPath)
+    checkEqual(dlBytes, UInt64("hello over lan!".utf8.count), "downloaded size matches")
+    checkEqual(try Data(contentsOf: dlPath), Data("hello over lan!".utf8), "downloaded content matches")
+
+    // Read-only enforces ReadOnly on write ops
+    var roDenied = false
+    do {
+        try LanShare.createDir(addr: addr, shareId: "ro1", relPath: "forbidden", pin: nil)
+    } catch LanError.readOnly {
+        roDenied = true
+    }
+    check(roDenied, "RO share denies createDir")
+
+    // PIN enforcement
+    var gotPinRequired = false
+    do {
+        _ = try LanShare.listDir(addr: addr, shareId: "rw1", relPath: "", pin: nil)
+    } catch LanError.pinRequired {
+        gotPinRequired = true
+    }
+    check(gotPinRequired, "missing PIN throws pinRequired")
+
+    var gotInvalidPin = false
+    do {
+        _ = try LanShare.listDir(addr: addr, shareId: "rw1", relPath: "", pin: "000000")
+    } catch LanError.invalidPin {
+        gotInvalidPin = true
+    }
+    check(gotInvalidPin, "wrong PIN throws invalidPin")
+
+    // Valid PIN CRUD round-trip
+    let validPin = "246810"
+    try LanShare.createDir(addr: addr, shareId: "rw1", relPath: "sub", pin: validPin)
+    try LanShare.uploadFile(addr: addr, shareId: "rw1", relPath: "sub/item.txt", pin: validPin, srcURL: uploadSrc)
+    try LanShare.rename(addr: addr, shareId: "rw1", relPath: "sub/item.txt", newName: "renamed.txt", pin: validPin)
+    let subList = try LanShare.listDir(addr: addr, shareId: "rw1", relPath: "sub", pin: validPin)
+    checkEqual(subList.writable, true, "RW share writable is true")
+    checkEqual(subList.entries.map { $0.name }, ["renamed.txt"], "uploaded & renamed file listed")
+
+    let dlRW = dlDir.appendingPathComponent("renamed.txt")
+    _ = try LanShare.downloadFile(addr: addr, shareId: "rw1", relPath: "sub/renamed.txt", pin: validPin, destURL: dlRW)
+    checkEqual(try Data(contentsOf: dlRW), uploadPayload, "RW upload/download roundtrip matches")
+
+    try LanShare.delete(addr: addr, shareId: "rw1", relPath: "sub", pin: validPin)
+    let afterDel = try LanShare.listDir(addr: addr, shareId: "rw1", relPath: "", pin: validPin)
+    check(afterDel.entries.isEmpty, "deleted directory removed")
+}
+
+// MARK: - 10. Updater Unit Tests
+
+runTest("AppUpdater SemVer parsing and comparison") {
+    checkEqual(AppUpdater.parseSemVer("v0.3.0"), SemVer(major: 0, minor: 3, patch: 0), "standard tag")
+    checkEqual(AppUpdater.parseSemVer("V1.12.3-beta.1+build5"), SemVer(major: 1, minor: 12, patch: 3), "prerelease+build tag")
+    checkEqual(AppUpdater.parseSemVer("rust-explorer-macos-feat-v0.3.0"), SemVer(major: 0, minor: 3, patch: 0), "prefixed macOS tag")
+    checkEqual(AppUpdater.parseSemVer("not-a-version"), nil, "invalid tag returns nil")
+
+    check(AppUpdater.isNewerVersion(current: "0.2.0", remoteTag: "v0.3.0"), "0.3.0 > 0.2.0")
+    check(AppUpdater.isNewerVersion(current: "0.2.0", remoteTag: "rust-explorer-macos-lan-v0.3.0"), "prefixed 0.3.0 > 0.2.0")
+    check(AppUpdater.isNewerVersion(current: "0.3.0-rc1", remoteTag: "v0.3.0"), "release > prerelease")
+    check(!AppUpdater.isNewerVersion(current: "0.3.0", remoteTag: "v0.3.0"), "equal is not newer")
+    check(!AppUpdater.isNewerVersion(current: "0.3.0", remoteTag: "v0.2.9"), "older is not newer")
+    check(!AppUpdater.isNewerVersion(current: "0.3.0", remoteTag: "v0.3.0-rc1"), "prerelease not newer than release")
+}
+
+runTest("AppUpdater release JSON parsing & magic validation") {
+    let json = """
+    [
+      {
+        "tag_name": "v0.9.0",
+        "draft": true,
+        "prerelease": false,
+        "assets": []
+      },
+      {
+        "tag_name": "v0.5.0-rc1",
+        "draft": false,
+        "prerelease": true,
+        "assets": []
+      },
+      {
+        "tag_name": "rust-explorer-macos-v0.3.0",
+        "name": "Mac Explorer v0.3.0",
+        "html_url": "https://github.com/Kertik-Creative/rust-explorer/releases/tag/rust-explorer-macos-v0.3.0",
+        "body": "Adds LAN share and updater.",
+        "draft": false,
+        "prerelease": false,
+        "assets": [
+          {
+            "name": "mac-explorer-setup",
+            "browser_download_url": "https://github.com/Kertik-Creative/rust-explorer/releases/download/v0.3.0/mac-explorer-setup",
+            "size": 1500000
+          },
+          {
+            "name": "Mac.Explorer.Installer.pkg",
+            "browser_download_url": "https://github.com/Kertik-Creative/rust-explorer/releases/download/v0.3.0/Mac.Explorer.Installer.pkg",
+            "size": 2400000
+          }
+        ]
+      }
+    ]
+    """
+    let rel = try AppUpdater.parseGitHubReleasesJSON(json)
+    checkEqual(rel.tagName, "rust-explorer-macos-v0.3.0", "ignores draft and prerelease")
+    checkEqual(rel.assetKind, .pkg, "prefers .pkg over setup binary")
+    checkEqual(rel.assetName, "Mac.Explorer.Installer.pkg", "selected pkg asset name")
+    checkEqual(rel.sizeBytes, 2_400_000, "pkg size extracted")
+
+    let httpOnly = json.replacingOccurrences(of: "https://github.com/Kertik-Creative/rust-explorer/releases/download", with: "http://github.com/Kertik-Creative/rust-explorer/releases/download")
+    let relHTTP = try AppUpdater.parseGitHubReleasesJSON(httpOnly)
+    check(relHTTP.downloadURL == nil, "rejects non-HTTPS asset URLs")
+
+    check(AppUpdater.isValidXarMagic([0x78, 0x61, 0x72, 0x21]), "valid xar! magic")
+    check(!AppUpdater.isValidXarMagic([0x4d, 0x5a, 0x90, 0x00]), "MZ rejected as xar!")
+    check(AppUpdater.isValidMachOMagic([0xcf, 0xfa, 0xed, 0xfe]), "valid Mach-O 64 LE magic")
+    check(AppUpdater.isValidMachOMagic([0xfe, 0xed, 0xfa, 0xcf]), "valid Mach-O 64 BE magic")
+    check(AppUpdater.isValidMachOMagic([0xca, 0xfe, 0xba, 0xbe]), "valid FAT Mach-O magic")
+    check(!AppUpdater.isValidMachOMagic([0x78, 0x61, 0x72, 0x21]), "xar! rejected as Mach-O")
 }
 
 // MARK: - Summary

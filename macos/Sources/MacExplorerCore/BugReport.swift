@@ -83,7 +83,7 @@ public struct BugReportStateSummary: Equatable, Sendable {
 /// Collects system/app diagnostics, formats Markdown bug reports, persists reports, and builds GitHub issue URLs.
 public enum BugReportBuilder {
     public static let appName = "Mac Explorer"
-    public static let appVersion = "0.1.0"
+    public static let appVersion = "0.3.0"
     public static let githubNewIssueBaseURL = "https://github.com/Kertik-Creative/rust-explorer/issues/new"
 
     public static var osVersionString: String {
